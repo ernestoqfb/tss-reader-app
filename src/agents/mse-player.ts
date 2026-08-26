@@ -178,21 +178,29 @@ export class MseEngine implements PlaybackEngine {
       // Interrupción del sistema (llamada/Siri/otra app): el SO pausa el
       // elemento sin pasar por nuestro pause(). Solo se reporta con contenido
       // vivo y fuera de pausa propia; el fin natural llega con ended=true.
-      // Gemelo del motor clásico: la pausa externa NO se consolida en el acto —
-      // el 'pause' de interrupción al bloquear pantalla puede ser transitorio y
-      // WebKit/Chrome dejan un auto-resume encolado; ventana de gracia de ~1.2s
-      // y solo si el elemento sigue pausado se reporta la pausa honesta.
+      // Gemelo del motor clásico: pausa externa correlacionada con el bloqueo
+      // de pantalla (hidden hace <2.5s) → reanudación ACTIVA con play() dentro
+      // del evento (verificado en campo iOS 2026-08-26: el SO no reanuda solo);
+      // no correlacionada (AirPods/Siri/otra app) → gracia corta y pausa honesta.
+      document.addEventListener('visibilitychange', () => {
+        if (document.visibilityState === 'hidden') {
+          this._lastHiddenAt = Date.now();
+          this._lockResumeAttempts = 0;
+        }
+      });
       this.audio.addEventListener('pause', () => {
         const a = this.audio;
         if (!a) return;
         if (this._intentionallyPaused || !this._hasCurrent || a.ended) return;
-        if (this._systemPauseGraceId) return;
-        this._systemPauseGraceId = window.setTimeout(() => {
-          this._systemPauseGraceId = 0;
-          const el = this.audio;
-          if (!el || this._intentionallyPaused || !this._hasCurrent) return;
-          if (el.paused && !el.ended) this.systemPauseCallback?.();
-        }, 1200);
+        if (this._lockCorrelated() && this._lockResumeAttempts < 3) {
+          this._lockResumeAttempts++;
+          void a.play().then(
+            () => this.scheduleResumeVerification(false),
+            () => this._armSystemPauseGrace(),
+          );
+          return;
+        }
+        this._armSystemPauseGrace();
       });
       this.audio.addEventListener('playing', () => {
         this._clearPendingVerifications();
@@ -203,6 +211,33 @@ export class MseEngine implements PlaybackEngine {
 
   private _systemPauseGraceId = 0;
   private _resumeVerifyId = 0;
+  private _lastHiddenAt = 0;
+  private _lockResumeAttempts = 0;
+
+  private _lockCorrelated(): boolean {
+    return (
+      document.visibilityState === 'hidden' && Date.now() - this._lastHiddenAt < 2500
+    );
+  }
+
+  private _armSystemPauseGrace(): void {
+    if (this._systemPauseGraceId) return;
+    this._systemPauseGraceId = window.setTimeout(() => {
+      this._systemPauseGraceId = 0;
+      const el = this.audio;
+      if (!el || this._intentionallyPaused || !this._hasCurrent) return;
+      if (!el.paused || el.ended) return;
+      if (this._lockCorrelated() && this._lockResumeAttempts < 3) {
+        this._lockResumeAttempts++;
+        void el.play().then(
+          () => this.scheduleResumeVerification(false),
+          () => this.systemPauseCallback?.(),
+        );
+        return;
+      }
+      this.systemPauseCallback?.();
+    }, 1200);
+  }
 
   private _clearPendingVerifications(): void {
     if (this._systemPauseGraceId) {

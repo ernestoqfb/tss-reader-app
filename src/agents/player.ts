@@ -79,25 +79,37 @@ export class PlayerAgent implements PlaybackEngine {
       // iOS: reproducir inline (sin fullscreen).
       this.audio.setAttribute('playsinline', 'true');
       this.audio.volume = this._volume;
-      // Una pausa EXTERNA no se consolida de inmediato: al bloquear la pantalla
-      // WebKit emite un 'pause' de interrupción TRANSITORIO y deja encolado un
-      // auto-resume para el fin de la interrupción. Consolidarla en el acto
-      // (pause() del motor) cancelaba ese auto-resume y convertía el bloqueo de
-      // pantalla en corte definitivo. Ventana de gracia: si en ~1.2s llega
-      // 'playing' (WebKit reanudó solo), no pasó nada; si no, pausa honesta —
-      // la desconexión de AirPods (que NO auto-reanuda) sigue cayendo a pausa
-      // honesta, solo que ~1s después.
+      // Momento de la última transición visible→hidden: discrimina la pausa
+      // por BLOQUEO DE PANTALLA (llega pegada a esa transición) de la pausa de
+      // usuario por cambio de ruta (AirPods), que ocurre sin transición reciente.
+      document.addEventListener('visibilitychange', () => {
+        if (document.visibilityState === 'hidden') {
+          this._lastHiddenAt = Date.now();
+          this._lockResumeAttempts = 0;
+        }
+      });
+      // Una pausa EXTERNA tiene dos destinos (verificado en campo 2026-08-26:
+      // al bloquear pantalla WebKit pausa el <audio> de la PWA y NO lo reanuda
+      // solo — esperar pasivamente el auto-resume no funciona):
+      //  • Correlacionada con el bloqueo (hidden hace <2.5s): reanudar ACTIVO
+      //    con play() síncrono dentro del propio evento — es la única ventana
+      //    de CPU garantizada antes de que iOS congele el JS. Máx 3 intentos
+      //    por transición para no pelear con una pausa real.
+      //  • No correlacionada (AirPods, Siri, otra app): gracia corta y pausa
+      //    honesta — exactamente el caso que protege el fix A.
       this.audio.addEventListener('pause', () => {
         const a = this.audio;
         if (!a) return;
         if (this._intentionallyPaused || !this._currentParagraphId || a.ended) return;
-        if (this._systemPauseGraceId) return;
-        this._systemPauseGraceId = window.setTimeout(() => {
-          this._systemPauseGraceId = 0;
-          const el = this.audio;
-          if (!el || this._intentionallyPaused || !this._currentParagraphId) return;
-          if (el.paused && !el.ended) this.systemPauseCallback?.();
-        }, 1200);
+        if (this._lockCorrelated() && this._lockResumeAttempts < 3) {
+          this._lockResumeAttempts++;
+          void a.play().then(
+            () => this.scheduleResumeVerification(false),
+            () => this._armSystemPauseGrace(),
+          );
+          return;
+        }
+        this._armSystemPauseGrace();
       });
       // Audio sonando de verdad: desarma la gracia de pausa externa y la
       // verificación diferida pendientes.
@@ -106,6 +118,38 @@ export class PlayerAgent implements PlaybackEngine {
       });
     }
     return this.audio;
+  }
+
+  private _lastHiddenAt = 0;
+  private _lockResumeAttempts = 0;
+
+  private _lockCorrelated(): boolean {
+    return (
+      document.visibilityState === 'hidden' && Date.now() - this._lastHiddenAt < 2500
+    );
+  }
+
+  /** Gracia corta antes de consolidar una pausa externa: si en ~1.2s llega
+   *  'playing', no pasó nada; al expirar, si el bloqueo de pantalla ocurrió en
+   *  el intermedio (pause ANTES que visibilitychange), se intenta la
+   *  reanudación activa; si no, pausa honesta. */
+  private _armSystemPauseGrace(): void {
+    if (this._systemPauseGraceId) return;
+    this._systemPauseGraceId = window.setTimeout(() => {
+      this._systemPauseGraceId = 0;
+      const el = this.audio;
+      if (!el || this._intentionallyPaused || !this._currentParagraphId) return;
+      if (!el.paused || el.ended) return;
+      if (this._lockCorrelated() && this._lockResumeAttempts < 3) {
+        this._lockResumeAttempts++;
+        void el.play().then(
+          () => this.scheduleResumeVerification(false),
+          () => this.systemPauseCallback?.(),
+        );
+        return;
+      }
+      this.systemPauseCallback?.();
+    }, 1200);
   }
 
   private _clearPendingVerifications(): void {
