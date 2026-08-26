@@ -10,6 +10,8 @@ import ReactDOM from 'react-dom/client';
 import App from './App';
 import './styles/global.css';
 import { initAutoSync } from './lib/auto-sync';
+import { initDiagGlobals } from './lib/diag';
+initDiagGlobals();
 import { idbCacheStore } from './lib/indexeddb-cache';
 import { docsStore } from './lib/library-docs';
 import { primeAudioSession } from './lib/ios-audio';

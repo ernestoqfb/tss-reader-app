@@ -1,7 +1,9 @@
+import { diag } from '../lib/diag';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { usePlayback } from '../hooks/usePlayback';
 import { usePlaybackStore } from '../store/playback-store';
 import { useDocumentStore } from '../store/document-store';
+import { useLibraryStore } from '../store/library-store';
 import { playerAgent } from '../agents/player';
 import { fetchTTS } from '../agents/tts-client';
 import { chunkParagraph } from '../agents/chunker';
@@ -213,6 +215,16 @@ export function PlayerBar({ doc }: PlayerBarProps) {
     return ttsResult;
   };
 
+  /** Persiste el chunk sonando DIRECTO a la biblioteca (sin pasar por el
+   *  render de ReaderView, que en background puede diferirse): así la posición
+   *  intra-párrafo sobrevive un kill de la PWA aunque React no re-renderice. */
+  const persistChunkProgress = (chunkIdx: number) => {
+    const bookId = useDocumentStore.getState().currentBookId;
+    if (!bookId) return;
+    const st = usePlaybackStore.getState();
+    useLibraryStore.getState().updateProgress(bookId, st.chapterIndex, st.paragraphIndex, undefined, chunkIdx);
+  };
+
   /** Reproduce el chunk chainRef.nextIndex y avanza el estado de la cadena. */
   const playChunkFromChain = async (): Promise<void> => {
     const chain = chainRef.current;
@@ -267,6 +279,9 @@ export function PlayerBar({ doc }: PlayerBarProps) {
 
     consecutiveSkipsRef.current = 0;
     chain.nextIndex += 1;
+    // Posición intra-párrafo: sonando el chunk nextIndex-1 de la cadena.
+    usePlaybackStore.getState().setChunkPos(chain.nextIndex - 1, chain.chunks.length);
+    persistChunkProgress(chain.nextIndex - 1);
     // A3: reproducción MANUAL de un chunk (distinta del swap pre-encolado) →
     // avanza el epoch. Un queueUpcoming lanzado antes de este punto capturó un
     // epoch menor y abortará en su gate post-await, sin encolar un chunk ya
@@ -370,7 +385,11 @@ export function PlayerBar({ doc }: PlayerBarProps) {
     try {
       const upcoming = chain.chunks[chain.nextIndex];
       if (upcoming) {
-        const r = await fetchTTS(upcoming);
+        // Una sola falla aquí dejaba la frontera SIN queuedUrl y la cadena
+        // moría en background sin reintento — mismo retry/backoff del camino
+        // crítico (los gates gen/chain/epoch de abajo siguen protegiendo).
+        const r = await fetchChunkWithRetry(upcoming, chain.gen);
+        if (!r.success) diag('queue-fetch-fallo', { idx: chain.nextIndex, err: r.error?.message?.slice(0, 80) });
         if (r.success && usePlaybackStore.getState().generationId === chain.gen && chainRef.current === chain && chain.queueEpoch === epoch) {
           playerAgent.queueNext([r.data.audio], r.data.words, {
             paragraphId: chain.paragraph.id,
@@ -400,8 +419,11 @@ export function PlayerBar({ doc }: PlayerBarProps) {
         strategy: 'sentence',
       });
       if (!chunkResult.success || chunkResult.data.chunks.length === 0) return;
-      const r = await fetchTTS(chunkResult.data.chunks[0]);
-      if (!r.success) return;
+      const r = await fetchChunkWithRetry(chunkResult.data.chunks[0], chain.gen);
+      if (!r.success) {
+        diag('queue-fetch-fallo-xparrafo', r.error?.message?.slice(0, 80));
+        return;
+      }
       if (usePlaybackStore.getState().generationId !== chain.gen || chainRef.current !== chain || chain.queueEpoch !== epoch) return;
       pendingNextChainRef.current = {
         gen: chain.gen,
@@ -544,7 +566,27 @@ export function PlayerBar({ doc }: PlayerBarProps) {
     const chapter = doc.chapters[st.chapterIndex];
     const paragraph = chapter?.paragraphs[st.paragraphIndex];
     if (paragraph) {
-      await loadAndPlayParagraph(paragraph, st.voiceId, st.speed, st.generationId);
+      // Reanudación a MITAD de párrafo: si la biblioteca guardó el chunk donde
+      // iba ESTA misma posición (mismo capítulo/párrafo), arrancar desde ahí en
+      // vez de re-leer el párrafo completo (párrafos largos = minutos de
+      // re-escucha). Los índices de chunk son estables entre voces/velocidades.
+      // Prioridad: la cadena viva de ESTA sesión (posición exacta al chunk),
+      // luego el lastReadChunk persistido (relanzamiento en frío de la PWA).
+      const chain = chainRef.current;
+      const bookId = useDocumentStore.getState().currentBookId;
+      const entry = bookId
+        ? useLibraryStore.getState().books.find((b) => b.id === bookId)
+        : undefined;
+      const startChunk =
+        chain && chain.paragraph.id === paragraph.id && chain.gen === st.generationId
+          ? Math.max(0, chain.nextIndex - 1)
+          : entry &&
+              entry.lastReadChapter === st.chapterIndex &&
+              entry.lastReadParagraph === st.paragraphIndex &&
+              entry.lastReadChunk != null
+            ? entry.lastReadChunk
+            : 0;
+      await loadAndPlayParagraph(paragraph, st.voiceId, st.speed, st.generationId, startChunk);
     }
   };
 
@@ -828,6 +870,8 @@ export function PlayerBar({ doc }: PlayerBarProps) {
         chainRef.current = nextChain;
         store.nextParagraph(useDocumentStore.getState().doc || doc);
         store.setWordIndex(0);
+        store.setChunkPos(0, nextChain.chunks.length);
+        persistChunkProgress(0);
         setParagraphTiming(meta.paragraphId, { status: 'ready', timings });
         void queueUpcoming(nextChain);
         return;
@@ -838,6 +882,8 @@ export function PlayerBar({ doc }: PlayerBarProps) {
         chain.wordOffset += played.text.split(/\s+/).filter(Boolean).length;
       }
       chain.nextIndex += 1;
+      usePlaybackStore.getState().setChunkPos(chain.nextIndex - 1, chain.chunks.length);
+      persistChunkProgress(chain.nextIndex - 1);
       void queueUpcoming(chain);
     });
 
@@ -850,12 +896,14 @@ export function PlayerBar({ doc }: PlayerBarProps) {
     // también falla, playBlockedCallback vuelve a entrar y esta vez (ventana de
     // 10s agotada... aún vigente) cae a la pausa honesta de siempre.
     playerAgent.setPlayBlockedCallback(() => {
+      diag('playblocked-cb', { vis: document.visibilityState });
       if (
         document.visibilityState === 'hidden' &&
         usePlaybackStore.getState().isPlaying &&
         Date.now() - bgRetryAtRef.current > 10_000
       ) {
         bgRetryAtRef.current = Date.now();
+        diag('playblocked-bg-retry');
         playerAgent.resume();
         return;
       }
@@ -878,6 +926,7 @@ export function PlayerBar({ doc }: PlayerBarProps) {
     // watchdog de foreground tampoco interviene.
     playerAgent.setSystemPauseCallback(() => {
       if (!usePlaybackStore.getState().isPlaying) return;
+      diag('syspause-consolidada');
       playerAgent.pause();
       usePlaybackStore.getState().pause();
     });

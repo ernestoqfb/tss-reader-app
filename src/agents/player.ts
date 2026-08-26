@@ -1,6 +1,7 @@
 import { WordTiming } from '../types';
 import { MseEngine } from './mse-player';
 import { unlockAudio, primeAudioSession } from '../lib/ios-audio';
+import { diag } from '../lib/diag';
 import type {
   PlaybackEngine,
   WordChangeCallback,
@@ -100,12 +101,29 @@ export class PlayerAgent implements PlaybackEngine {
       this.audio.addEventListener('pause', () => {
         const a = this.audio;
         if (!a) return;
-        if (this._intentionallyPaused || !this._currentParagraphId || a.ended) return;
+        if (this._intentionallyPaused || !this._currentParagraphId || a.ended) {
+          if (a.ended) diag('pause-fin-natural');
+          return;
+        }
+        diag('pause-ext', {
+          ct: a.currentTime.toFixed(1),
+          lock: this._lockCorrelated(),
+          att: this._lockResumeAttempts,
+          vis: document.visibilityState,
+          dtHidden: Date.now() - this._lastHiddenAt,
+        });
         if (this._lockCorrelated() && this._lockResumeAttempts < 3) {
           this._lockResumeAttempts++;
+          primeAudioSession();
           void a.play().then(
-            () => this.scheduleResumeVerification(false),
-            () => this._armSystemPauseGrace(),
+            () => {
+              diag('lockresume-resuelto', { paused: this.audio?.paused });
+              this.scheduleResumeVerification(false);
+            },
+            (e) => {
+              diag('lockresume-rechazado', String(e?.name || e));
+              this._armSystemPauseGrace();
+            },
           );
           return;
         }
@@ -114,6 +132,7 @@ export class PlayerAgent implements PlaybackEngine {
       // Audio sonando de verdad: desarma la gracia de pausa externa y la
       // verificación diferida pendientes.
       this.audio.addEventListener('playing', () => {
+        diag('playing', { ct: this.audio?.currentTime?.toFixed(1) });
         this._clearPendingVerifications();
       });
     }
@@ -140,6 +159,7 @@ export class PlayerAgent implements PlaybackEngine {
       const el = this.audio;
       if (!el || this._intentionallyPaused || !this._currentParagraphId) return;
       if (!el.paused || el.ended) return;
+      diag('gracia-expira', { lock: this._lockCorrelated(), att: this._lockResumeAttempts });
       if (this._lockCorrelated() && this._lockResumeAttempts < 3) {
         this._lockResumeAttempts++;
         void el.play().then(
@@ -148,6 +168,7 @@ export class PlayerAgent implements PlaybackEngine {
         );
         return;
       }
+      diag('pausa-honesta');
       this.systemPauseCallback?.();
     }, 1200);
   }
@@ -195,6 +216,7 @@ export class PlayerAgent implements PlaybackEngine {
 
     audio.onended = () => {
       cancelAnimationFrame(this._rafId);
+      diag('ended', { queued: !!this.queuedUrl, vis: document.visibilityState });
       // Si hay un chunk pre-encolado, el swap es SÍNCRONO aquí dentro del
       // handler de `ended`: mismo elemento, sin limpieza ni fetch de por medio.
       if (this.queuedUrl && this.queuedMeta) {
@@ -208,7 +230,10 @@ export class PlayerAgent implements PlaybackEngine {
         this.queuedMeta = null;
         audio.src = this.objectUrl;
         this._intentionallyPaused = false;
-        void audio.play().catch(() => this.playBlockedCallback?.());
+        void audio.play().catch((e) => {
+          diag('swap-play-rechazado', String(e?.name || e));
+          this.playBlockedCallback?.();
+        });
         this._startWordTracking();
         this.chunkStartCallback?.(meta, this._timings);
         return;
@@ -227,6 +252,7 @@ export class PlayerAgent implements PlaybackEngine {
     // y el usuario veía ▶ sin sonido y sin error visible. Lo enrutamos a la
     // recuperación del PlayerBar (reintentar/saltar) igual que un chunk fallido.
     audio.onerror = () => {
+      diag('audio-error', { code: this.audio?.error?.code });
       this._currentParagraphId = null;
       this._timings = [];
       cancelAnimationFrame(this._rafId);
@@ -237,10 +263,16 @@ export class PlayerAgent implements PlaybackEngine {
   play(): void {
     const audio = this.audio;
     if (!audio || !this._currentParagraphId) return;
+    // Re-afirmar la sesión 'playback' (idempotente): tras volver de background
+    // iOS puede haberla degradado y sin ella no hay exención de background.
+    primeAudioSession();
     // Un rechazo (autoplay/background) ya no es silencioso: se notifica para
     // que la UI quede en pausa honesta en vez de "reproduciendo" mudo.
     this._intentionallyPaused = false;
-    void audio.play().catch(() => this.playBlockedCallback?.());
+    void audio.play().catch((e) => {
+      diag('play-rechazado', String(e?.name || e));
+      this.playBlockedCallback?.();
+    });
     this._startWordTracking();
   }
 
@@ -282,6 +314,7 @@ export class PlayerAgent implements PlaybackEngine {
     // audio.play() reanuda incluso desde background en iOS.
     const audio = this.audio;
     if (!audio || !this._currentParagraphId) return;
+    primeAudioSession();
     this._intentionallyPaused = false;
     // Si iOS rechaza la reanudación (sin gesto vigente), se enruta a
     // playBlockedCallback para que la UI quede en pausa honesta — igual que
@@ -443,15 +476,28 @@ export class PlayerAgent implements PlaybackEngine {
 
 // ── Selección de motor por CAPACIDAD (no por user-agent) ──────────────────
 // Se usa el motor MSE (stream continuo, sobrevive a la pantalla apagada en
-// Android) cuando el navegador soporta MediaSource real con 'audio/mpeg'. En
-// iPhone el MediaSource clásico NO existe (solo ManagedMediaSource en WebKit):
-// ahí se cae al motor clásico, que ya funciona en background en iOS.
-// Escape hatch para soporte remoto (sin UI): localStorage folio-engine=classic
-// fuerza el motor clásico en cualquier dispositivo.
+// Android) cuando el navegador soporta MediaSource real con 'audio/mpeg'.
+// CAUSA RAÍZ DE CAMPO 2026-08-26: iOS moderno (17.1+) SÍ expone el MediaSource
+// clásico en iPhone, así que el gate anterior ("en iPhone el MediaSource
+// clásico no existe") dejó de sostenerse tras actualizar el teléfono y el
+// iPhone cayó al MseEngine — el motor diseñado para Android. En background,
+// iOS congela el JS del que dependen appendBuffer/timeupdate/fetch del MSE:
+// el SourceBuffer se drena y el audio muere en segundos (en 'waiting', SIN
+// evento 'pause' — por eso ningún fix basado en 'pause' disparó jamás), tanto
+// al bloquear pantalla como al cambiar de app. Regla nueva: la PRESENCIA de
+// ManagedMediaSource en un dispositivo táctil identifica WebKit-iOS/iPadOS →
+// motor clásico SIEMPRE (el único que sobrevive el background ahí, verificado
+// en campo jul/ago 2026). Escape hatches: localStorage folio-engine=classic|mse.
 function selectEngine(): PlaybackEngine {
   try {
-    if (typeof localStorage !== 'undefined' && localStorage.getItem('folio-engine') === 'classic') {
+    const forced = typeof localStorage !== 'undefined' && localStorage.getItem('folio-engine');
+    if (forced === 'classic') {
+      diag('engine', 'classic (forzado)');
       return new PlayerAgent();
+    }
+    if (forced === 'mse') {
+      diag('engine', 'mse (forzado)');
+      return new MseEngine();
     }
   } catch {
     /* localStorage bloqueado (modo privado): sigue con detección por capacidad. */
@@ -464,14 +510,22 @@ function selectEngine(): PlaybackEngine {
     typeof MediaSource !== 'undefined' &&
     typeof MediaSource.isTypeSupported === 'function' &&
     MediaSource.isTypeSupported('audio/mpeg');
-  // WebKit-sin-MSE-real: si solo existe ManagedMediaSource (iOS) pero no el
-  // MediaSource clásico, NO usamos el motor MSE.
-  const onlyManaged =
-    hasWindow && !('MediaSource' in window) && 'ManagedMediaSource' in window;
+  // WebKit táctil (iPhone/iPad): ManagedMediaSource presente + multitouch.
+  // Ahí el MSE clásico existe pero NO tiene exención de background → clásico.
+  // El !('chrome' in window) evita el espejo del bug de hoy: si Chrome Android
+  // llega a exponer ManagedMediaSource, NO debe caer al clásico (perdería su
+  // supervivencia de background, que ahí la da el MSE).
+  const webkitTouch =
+    hasWindow &&
+    'ManagedMediaSource' in window &&
+    navigator.maxTouchPoints > 1 &&
+    !('chrome' in window);
 
-  if (hasRealMediaSource && !onlyManaged) {
+  if (hasRealMediaSource && !webkitTouch) {
+    diag('engine', { pick: 'mse', mse: true, touch: navigator.maxTouchPoints });
     return new MseEngine();
   }
+  diag('engine', { pick: 'classic', mse: hasRealMediaSource, webkitTouch });
   return new PlayerAgent();
 }
 

@@ -14,6 +14,10 @@ export interface LibraryEntry {
   lastReadParagraph?: number;
   /** % leído (0-100) por caracteres, calculado en ReaderView. */
   lastReadPercent?: number;
+  /** Chunk intra-párrafo donde iba la reproducción (índices del chunker,
+   *  estables entre voces/velocidades). Permite reanudar a MITAD de un párrafo
+   *  largo en vez de re-leerlo entero. */
+  lastReadChunk?: number;
   /** Portada reducida (dataURL JPEG) copiada de ExtractedDoc.coverDataUrl al importar.
    *  Es local-only y pesada (8–25KB): el snapshot de sync la EXCLUYE a propósito
    *  (A9) y mergeBooks la conserva por-campo si la entrada entrante no la trae. */
@@ -82,7 +86,7 @@ interface LibraryStore {
   tombstones: Tombstone[];
   addBook: (doc: ExtractedDoc) => string;
   removeBook: (id: string) => void;
-  updateProgress: (id: string, chapter: number, paragraph: number, percent?: number) => void;
+  updateProgress: (id: string, chapter: number, paragraph: number, percent?: number, chunk?: number) => void;
   /** Fusiona el snapshot remoto con lo local (merge por-campo, tombstones y
    *  last-write-wins por libro). `incomingTombstones` es opcional para
    *  compatibilidad con snapshots viejos y con el pull por-código. */
@@ -144,7 +148,7 @@ export const useLibraryStore = create<LibraryStore>()(
           { id, deletedAt: syncedNow() },
         ],
       })),
-      updateProgress: (id, chapter, paragraph, percent) => set((s) => ({
+      updateProgress: (id, chapter, paragraph, percent, chunk) => set((s) => ({
         books: s.books.map(b =>
           b.id === id
             ? {
@@ -152,6 +156,7 @@ export const useLibraryStore = create<LibraryStore>()(
                 lastReadChapter: chapter,
                 lastReadParagraph: paragraph,
                 ...(percent != null ? { lastReadPercent: percent } : {}),
+                ...(chunk != null ? { lastReadChunk: chunk } : {}),
                 updatedAt: syncedNow(),
               }
             : b

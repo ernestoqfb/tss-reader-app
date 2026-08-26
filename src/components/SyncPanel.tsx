@@ -1,3 +1,4 @@
+import { appVersion, getDiagText, clearDiag } from '../lib/diag';
 import { useState, useCallback } from 'react';
 import { useLibraryStore } from '../store/library-store';
 import { useSyncStatus } from '../store/sync-status-store';
@@ -190,6 +191,27 @@ export function SyncPanel() {
             <span className="lib-sync__spacer" />
           </div>
           {status && <p className="lib-sync__status">{status}</p>}
+          {/* Diagnóstico de campo: versión desplegada + trace de eventos del
+              reproductor (caja negra), para pegar en soporte. */}
+          <div className="lib-sync__row">
+            <span className="lib-sync__desc">v {appVersion()}</span>
+            <button
+              type="button"
+              className="pill"
+              onClick={() => {
+                const text = getDiagText();
+                void navigator.clipboard?.writeText(text).then(
+                  () => setStatus('Diagnóstico copiado — pégalo en el chat de soporte.'),
+                  () => setStatus(text.slice(-1500)),
+                );
+              }}
+            >
+              Copiar diagnóstico
+            </button>
+            <button type="button" className="pill" onClick={() => { clearDiag(); setStatus('Diagnóstico limpio.'); }}>
+              Limpiar
+            </button>
+          </div>
         </div>
       )}
     </div>

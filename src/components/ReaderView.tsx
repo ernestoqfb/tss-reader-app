@@ -37,6 +37,10 @@ export function ReaderView() {
   // thread y retrasando handleScroll/el seguimiento fino).
   const chapterIndex = usePlaybackStore((s) => s.chapterIndex);
   const paragraphIndex = usePlaybackStore((s) => s.paragraphIndex);
+  // Posición intra-párrafo por chunk: mueve el % dentro de párrafos largos
+  // (cambia ~cada 15-20s de audio, no a 60fps — re-render barato).
+  const chunkIndex = usePlaybackStore((s) => s.chunkIndex);
+  const chunkCount = usePlaybackStore((s) => s.chunkCount);
   const bookId = useDocumentStore((s) => s.currentBookId);
   const [showChapters, setShowChapters] = useState(false);
   const showAnnotations = useDocumentStore((s) => s.showAnnotations);
@@ -385,15 +389,28 @@ export function ReaderView() {
     for (let c = 0; c < chapterIndex; c++) read += doc.chapters[c]?.totalCharacters ?? 0;
     const paras = doc.chapters[chapterIndex]?.paragraphs ?? [];
     for (let p = 0; p < paragraphIndex && p < paras.length; p++) read += paras[p].text.length;
-    return Math.min(100, Math.round((read / doc.totalCharacters) * 100));
-  }, [doc, chapterIndex, paragraphIndex]);
+    // Fracción intra-párrafo por chunk sonado: sin esto, en párrafos largos el
+    // % quedaba clavado hasta el cambio de párrafo (bug de campo 2026-08-26).
+    const current = paras[paragraphIndex];
+    if (current && chunkCount > 0) {
+      read += current.text.length * Math.min(1, chunkIndex / chunkCount);
+    }
+    // Una décima de resolución: en libros grandes un chunk es <0.05% y el
+    // redondeo a entero volvía a clavar el indicador.
+    return Math.min(100, Math.round((read / doc.totalCharacters) * 1000) / 10);
+  }, [doc, chapterIndex, paragraphIndex, chunkIndex, chunkCount]);
 
   // Persiste el progreso de lectura en la biblioteca (lastRead* + updatedAt) para
-  // que reabrir el libro y la sincronización entre dispositivos retomen la posición.
+  // que reabrir el libro y la sincronización entre dispositivos retomen la posición
+  // — incluido el CHUNK intra-párrafo, para reanudar a mitad de párrafos largos.
   useEffect(() => {
     if (!bookId) return;
-    useLibraryStore.getState().updateProgress(bookId, chapterIndex, paragraphIndex, percent);
-  }, [bookId, chapterIndex, paragraphIndex, percent]);
+    // chunkCount===0 = todavía no suena nada en esta sesión (montaje en frío):
+    // NO pasar el chunk, o pisaríamos el lastReadChunk persistido con 0 y la
+    // reanudación a mitad de párrafo nacería muerta.
+    const chunk = chunkCount > 0 ? chunkIndex : undefined;
+    useLibraryStore.getState().updateProgress(bookId, chapterIndex, paragraphIndex, percent, chunk);
+  }, [bookId, chapterIndex, paragraphIndex, percent, chunkIndex, chunkCount]);
 
   // ── Regreso a la biblioteca ───────────────────────────────────────────────
   const closeReader = useCallback(() => {

@@ -8,6 +8,11 @@ interface PlaybackStore {
   paragraphIndex: number;
   wordIndex: number;
   positionMs: number;
+  // Posición intra-párrafo por CHUNK (el chunker corta por texto → índices
+  // estables entre voces/velocidades): chunk sonando y total del párrafo.
+  // Alimenta el % intra-párrafo y la reanudación a mitad de párrafo.
+  chunkIndex: number;
+  chunkCount: number;
 
   // State
   isPlaying: boolean;
@@ -31,6 +36,7 @@ interface PlaybackStore {
   setVolume: (volume: number) => void;
   setParagraphTiming: (paragraphId: string, status: TimingStatus) => void;
   setWordIndex: (index: number) => void;
+  setChunkPos: (index: number, count: number) => void;
   setPositionMs: (ms: number) => void;
   setBuffering: (buffering: boolean) => void;
   seekToParagraph: (chapterIndex: number, paragraphIndex: number) => void;
@@ -48,6 +54,8 @@ export const usePlaybackStore = create<PlaybackStore>()(
   paragraphIndex: 0,
   wordIndex: 0,
   positionMs: 0,
+  chunkIndex: 0,
+  chunkCount: 0,
   isPlaying: false,
   isBuffering: false,
   voiceId: 'es-MX-DaliaNeural',
@@ -83,6 +91,7 @@ export const usePlaybackStore = create<PlaybackStore>()(
   }),
 
   setWordIndex: (index: number) => set({ wordIndex: index }),
+  setChunkPos: (index: number, count: number) => set({ chunkIndex: index, chunkCount: count }),
   setPositionMs: (ms: number) => set({ positionMs: ms }),
   setBuffering: (buffering: boolean) => set({ isBuffering: buffering }),
 
@@ -91,6 +100,8 @@ export const usePlaybackStore = create<PlaybackStore>()(
     paragraphIndex,
     wordIndex: 0,
     positionMs: 0,
+    chunkIndex: 0,
+    chunkCount: 0,
     generationId: s.generationId + 1,
   })),
 
@@ -109,7 +120,7 @@ export const usePlaybackStore = create<PlaybackStore>()(
     // chapter.paragraphs lanza TypeError en el set del store.
     if (!chapter) return {};
     if (s.paragraphIndex < chapter.paragraphs.length - 1) {
-      return { paragraphIndex: s.paragraphIndex + 1, wordIndex: 0, positionMs: 0 };
+      return { paragraphIndex: s.paragraphIndex + 1, wordIndex: 0, positionMs: 0, chunkIndex: 0, chunkCount: 0 };
     }
     // Move to next chapter
     if (s.chapterIndex < doc.chapters.length - 1) {
@@ -118,6 +129,8 @@ export const usePlaybackStore = create<PlaybackStore>()(
         paragraphIndex: 0,
         wordIndex: 0,
         positionMs: 0,
+        chunkIndex: 0,
+        chunkCount: 0,
       };
     }
     return {}; // End of document
@@ -125,7 +138,7 @@ export const usePlaybackStore = create<PlaybackStore>()(
 
   prevParagraph: (doc: ExtractedDoc) => set((s) => {
     if (s.paragraphIndex > 0) {
-      return { paragraphIndex: s.paragraphIndex - 1, wordIndex: 0, positionMs: 0 };
+      return { paragraphIndex: s.paragraphIndex - 1, wordIndex: 0, positionMs: 0, chunkIndex: 0, chunkCount: 0 };
     }
     if (s.chapterIndex > 0) {
       const prevChapter = doc.chapters[s.chapterIndex - 1];
@@ -137,6 +150,8 @@ export const usePlaybackStore = create<PlaybackStore>()(
         paragraphIndex: prevChapter.paragraphs.length - 1,
         wordIndex: 0,
         positionMs: 0,
+        chunkIndex: 0,
+        chunkCount: 0,
       };
     }
     return {};
@@ -152,6 +167,8 @@ export const usePlaybackStore = create<PlaybackStore>()(
         paragraphIndex: 0,
         wordIndex: 0,
         positionMs: 0,
+        chunkIndex: 0,
+        chunkCount: 0,
       };
     }
     return {}; // Ya en el último capítulo
@@ -164,6 +181,8 @@ export const usePlaybackStore = create<PlaybackStore>()(
         paragraphIndex: 0,
         wordIndex: 0,
         positionMs: 0,
+        chunkIndex: 0,
+        chunkCount: 0,
       };
     }
     return {}; // Ya en el primer capítulo

@@ -63,6 +63,9 @@ export function initSwUpdate(): void {
         document.addEventListener('visibilitychange', () => {
           if (document.visibilityState === 'visible') void check();
         });
+        // En PWA standalone de iOS, volver por app-switch puede restaurar desde
+        // bfcache sin visibilitychange: pageshow cubre ese hueco.
+        window.addEventListener('pageshow', () => void check());
       },
     });
   } catch {

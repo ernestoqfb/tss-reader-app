@@ -1,8 +1,23 @@
 import { defineConfig } from 'vite'
 import react from '@vitejs/plugin-react'
 import { VitePWA } from 'vite-plugin-pwa'
+import { execSync } from 'node:child_process'
+
+// Sello de versión para diagnóstico de campo: confirma en el dispositivo QUÉ
+// commit corre realmente (el lag del SW causó falsos negativos repetidos).
+function gitCommit(): string {
+  try {
+    return execSync('git rev-parse --short HEAD').toString().trim()
+  } catch {
+    return 'dev'
+  }
+}
 
 export default defineConfig({
+  define: {
+    __APP_COMMIT__: JSON.stringify(gitCommit()),
+    __APP_BUILDTIME__: JSON.stringify(new Date().toISOString().slice(0, 16) + 'Z'),
+  },
   // A7 — dev same-origin: el frontend habla SIEMPRE con `/api/*` (igual que en
   // producción, donde la Pages Function sirve ese prefijo). En dev, este proxy
   // reenvía `/api/*` al worker local (`wrangler dev`, puerto 8787) quitando el
@@ -26,6 +41,12 @@ export default defineConfig({
       // 'prompt': el SW nuevo NO espera al doble-reinicio — la UI avisa
       // (UpdateToast) y un toque actualiza. Ver src/lib/sw-update.ts.
       registerType: 'prompt',
+      // El fallback de navegación NO debe interceptar /cdn-cgi/* (login de
+      // Access): con la sesión expirada, navegar al login se servía del
+      // precache y el usuario nunca veía la pantalla de OTP.
+      workbox: {
+        navigateFallbackDenylist: [/^\/cdn-cgi\//],
+      },
       manifest: {
         name: 'Folio — audiolector',
         short_name: 'Folio',

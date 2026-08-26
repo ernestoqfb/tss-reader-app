@@ -1,5 +1,9 @@
 # Cloudflare Pages — cabeceras de seguridad para todas las rutas.
 # Access ya bloquea a los no autenticados; estas cabeceras endurecen al navegador.
+# Reescrito 2026-08-26 (auditoría): las reglas viejas eran huérfanas de otro
+# proyecto (/data/*, /config.js, /lib/*, /app.js, /styles.css no existen aquí)
+# y NO cubrían sw.js/workbox — un sw.js cacheado por CDN retrasa updates y fue
+# sospechoso recurrente de "el iPhone corre código viejo".
 /*
   X-Frame-Options: DENY
   X-Content-Type-Options: nosniff
@@ -7,24 +11,23 @@
   Permissions-Policy: geolocation=(), microphone=(), camera=()
   Strict-Transport-Security: max-age=31536000; includeSubDomains
 
-# Datos sensibles: sin cache, para que un cambio se vea al instante.
-/data/*
+# El SW y su runtime de workbox: SIEMPRE frescos (el flujo de update de la PWA
+# depende de que el fetch de sw.js vea la versión nueva de inmediato).
+/sw.js
+  Cache-Control: no-cache, must-revalidate
+/workbox-*.js
   Cache-Control: no-cache, must-revalidate
 
-# config.js: sin cache (si rotas algo, surte efecto ya).
-/config.js
+# HTML de entrada: sin cache (referencia los bundles con hash).
+/
   Cache-Control: no-cache, must-revalidate
-
-# HTML principal: sin cache.
 /index.html
   Cache-Control: no-cache, must-revalidate
 
-# Librerías que no cambian: cache largo e inmutable.
-/lib/*
-  Cache-Control: public, max-age=31536000, immutable
+# Manifest: sin cache (los updates de íconos/nombre deben verse).
+/manifest.webmanifest
+  Cache-Control: no-cache, must-revalidate
 
-# JS/CSS de la app: cache corto (cambia con cada release).
-/app.js
-  Cache-Control: public, max-age=300
-/styles.css
-  Cache-Control: public, max-age=300
+# Bundles con hash en el nombre: inmutables.
+/assets/*
+  Cache-Control: public, max-age=31536000, immutable

@@ -194,6 +194,7 @@ export class MseEngine implements PlaybackEngine {
         if (this._intentionallyPaused || !this._hasCurrent || a.ended) return;
         if (this._lockCorrelated() && this._lockResumeAttempts < 3) {
           this._lockResumeAttempts++;
+          primeAudioSession();
           void a.play().then(
             () => this.scheduleResumeVerification(false),
             () => this._armSystemPauseGrace(),
@@ -316,6 +317,7 @@ export class MseEngine implements PlaybackEngine {
   play(): void {
     const audio = this.audio;
     if (!audio || !this._hasCurrent) return;
+    primeAudioSession();
     // Un rechazo (autoplay/background) se notifica para que la UI quede en
     // pausa honesta en vez de "reproduciendo" muda.
     this._intentionallyPaused = false;
@@ -327,6 +329,7 @@ export class MseEngine implements PlaybackEngine {
   resume(): void {
     const audio = this.audio;
     if (!audio || !this._hasCurrent) return;
+    primeAudioSession();
     this._intentionallyPaused = false;
     // Gemelo del motor clásico: un rechazo se enruta a playBlockedCallback
     // (pausa honesta) en vez de tragarse en silencio; y un play() que RESUELVE
