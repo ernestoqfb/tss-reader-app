@@ -196,6 +196,10 @@ export function PlayerBar({ doc }: PlayerBarProps) {
     warmCount: number;
   }
   const chainRef = useRef<ChunkChain | null>(null);
+  // Último reintento de play() en background (playBlocked con pantalla
+  // apagada): máximo uno por ventana de 10s para no ciclar contra un rechazo
+  // persistente.
+  const bgRetryAtRef = useRef(0);
 
   const fetchChunkWithRetry = async (chunk: TTSChunk, gen: number) => {
     // Errores transitorios (red intermitente, 429) se reintentan solos con
@@ -839,7 +843,22 @@ export function PlayerBar({ doc }: PlayerBarProps) {
 
     // play() rechazado (background de Android, autoplay): UI honesta en pausa
     // — el siguiente gesto o el control de Media Session reanudan.
+    // EXCEPCIÓN en background: un play() post-fetch en frontera de chunk sin
+    // pre-encolado puede rechazarse con pantalla apagada aunque el elemento ya
+    // esté desbloqueado; ahí un ÚNICO reintento vía resume() (que trae su
+    // propia verificación diferida) suele revivir la cadena. Si el reintento
+    // también falla, playBlockedCallback vuelve a entrar y esta vez (ventana de
+    // 10s agotada... aún vigente) cae a la pausa honesta de siempre.
     playerAgent.setPlayBlockedCallback(() => {
+      if (
+        document.visibilityState === 'hidden' &&
+        usePlaybackStore.getState().isPlaying &&
+        Date.now() - bgRetryAtRef.current > 10_000
+      ) {
+        bgRetryAtRef.current = Date.now();
+        playerAgent.resume();
+        return;
+      }
       usePlaybackStore.getState().pause();
       setPlayBlocked(true);
     });

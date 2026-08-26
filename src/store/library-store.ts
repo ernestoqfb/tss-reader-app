@@ -43,12 +43,30 @@ const TOMBSTONE_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 // GET/PUT de /sync/me. Best-effort: NO compensa la latencia fina de la red,
 // pero sí corrige relojes de dispositivo desfasados por minutos/horas, que es
 // lo que provoca el retroceso silencioso de progreso en el LWW por-libro.
+// Persistido en localStorage: cada arranque partía de 0 hasta el primer sync,
+// y en esa ventana el progreso local se estampaba con el reloj SIN corregir —
+// con reloj de dispositivo atrasado, el initialPull hacía ganar al snapshot de
+// nube más viejo y el % "no avanzaba". El offset de la sesión anterior es una
+// aproximación mucho mejor que 0 (el desfase de reloj cambia lento).
+const CLOCK_OFFSET_KEY = 'folio-clock-offset';
 let clockOffsetMs = 0;
+try {
+  const saved = Number(localStorage.getItem(CLOCK_OFFSET_KEY));
+  if (Number.isFinite(saved)) clockOffsetMs = saved;
+} catch {
+  /* storage no disponible: offset 0 hasta el primer sync */
+}
 
 /** Ajusta el offset del reloj sincronizado. Lo llama auto-sync con el serverNow
  *  que devuelve el worker. */
 export function setSyncClockOffset(offsetMs: number): void {
-  if (Number.isFinite(offsetMs)) clockOffsetMs = offsetMs;
+  if (!Number.isFinite(offsetMs)) return;
+  clockOffsetMs = offsetMs;
+  try {
+    localStorage.setItem(CLOCK_OFFSET_KEY, String(offsetMs));
+  } catch {
+    /* best-effort */
+  }
 }
 
 /** "Ahora" corregido por el offset del servidor. Usar SIEMPRE esto (no Date.now())

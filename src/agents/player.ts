@@ -66,6 +66,11 @@ export class PlayerAgent implements PlaybackEngine {
   // pedimos nosotros con contenido vivo.
   private _intentionallyPaused = true;
   private systemPauseCallback: SystemPauseCallback | null = null;
+  // Timers de la ventana de gracia de pausa externa y de la verificación
+  // diferida de resume; se desarman en 'playing', pause(), load() y fullStop()
+  // para que un timer viejo no tumbe un chunk nuevo.
+  private _systemPauseGraceId = 0;
+  private _resumeVerifyId = 0;
 
   private getAudio(): HTMLAudioElement {
     if (!this.audio) {
@@ -74,14 +79,44 @@ export class PlayerAgent implements PlaybackEngine {
       // iOS: reproducir inline (sin fullscreen).
       this.audio.setAttribute('playsinline', 'true');
       this.audio.volume = this._volume;
+      // Una pausa EXTERNA no se consolida de inmediato: al bloquear la pantalla
+      // WebKit emite un 'pause' de interrupción TRANSITORIO y deja encolado un
+      // auto-resume para el fin de la interrupción. Consolidarla en el acto
+      // (pause() del motor) cancelaba ese auto-resume y convertía el bloqueo de
+      // pantalla en corte definitivo. Ventana de gracia: si en ~1.2s llega
+      // 'playing' (WebKit reanudó solo), no pasó nada; si no, pausa honesta —
+      // la desconexión de AirPods (que NO auto-reanuda) sigue cayendo a pausa
+      // honesta, solo que ~1s después.
       this.audio.addEventListener('pause', () => {
         const a = this.audio;
         if (!a) return;
         if (this._intentionallyPaused || !this._currentParagraphId || a.ended) return;
-        this.systemPauseCallback?.();
+        if (this._systemPauseGraceId) return;
+        this._systemPauseGraceId = window.setTimeout(() => {
+          this._systemPauseGraceId = 0;
+          const el = this.audio;
+          if (!el || this._intentionallyPaused || !this._currentParagraphId) return;
+          if (el.paused && !el.ended) this.systemPauseCallback?.();
+        }, 1200);
+      });
+      // Audio sonando de verdad: desarma la gracia de pausa externa y la
+      // verificación diferida pendientes.
+      this.audio.addEventListener('playing', () => {
+        this._clearPendingVerifications();
       });
     }
     return this.audio;
+  }
+
+  private _clearPendingVerifications(): void {
+    if (this._systemPauseGraceId) {
+      clearTimeout(this._systemPauseGraceId);
+      this._systemPauseGraceId = 0;
+    }
+    if (this._resumeVerifyId) {
+      clearTimeout(this._resumeVerifyId);
+      this._resumeVerifyId = 0;
+    }
   }
 
   /**
@@ -193,6 +228,7 @@ export class PlayerAgent implements PlaybackEngine {
 
   pause(): void {
     this._intentionallyPaused = true;
+    this._clearPendingVerifications();
     this.audio?.pause();
     cancelAnimationFrame(this._rafId);
   }
@@ -221,15 +257,33 @@ export class PlayerAgent implements PlaybackEngine {
 
   /** Verificación diferida post-resume: si tras ~1.5s el elemento sigue pausado
    *  sin que nadie pidiera pausa, el play() "exitoso" fue un no-op de
-   *  interrupción → pausa honesta (motor + UI vía playBlockedCallback). */
-  private scheduleResumeVerification(): void {
-    window.setTimeout(() => {
+   *  interrupción. Antes de rendirse, UN reintento de play() (la interrupción
+   *  pudo terminar entre el comando de Media Session y el timeout); si el
+   *  reintento tampoco arranca → pausa honesta (motor + UI vía
+   *  playBlockedCallback). El evento 'playing' desarma la verificación. */
+  private scheduleResumeVerification(retryLeft = true): void {
+    if (this._resumeVerifyId) clearTimeout(this._resumeVerifyId);
+    this._resumeVerifyId = window.setTimeout(() => {
+      this._resumeVerifyId = 0;
       const a = this.audio;
       if (!a || this._intentionallyPaused || !this._currentParagraphId) return;
-      if (a.paused) {
-        this.pause();
-        this.playBlockedCallback?.();
+      if (!a.paused) return;
+      if (retryLeft) {
+        // Vigencia: si el rechazo llega DESPUÉS de un load()/next (AbortError
+        // sobre el mismo elemento), no debe pausar el chunk nuevo.
+        const pid = this._currentParagraphId;
+        void a.play().then(
+          () => this.scheduleResumeVerification(false),
+          () => {
+            if (this._intentionallyPaused || this._currentParagraphId !== pid) return;
+            this.pause();
+            this.playBlockedCallback?.();
+          },
+        );
+        return;
       }
+      this.pause();
+      this.playBlockedCallback?.();
     }, 1500);
   }
 
@@ -245,6 +299,7 @@ export class PlayerAgent implements PlaybackEngine {
   fullStop(): void {
     cancelAnimationFrame(this._rafId);
     this._intentionallyPaused = true;
+    this._clearPendingVerifications();
     if (this.audio) {
       // Desata onended/onerror ANTES de parar: un stop manual (next/prev/reload)
       // no debe disparar el end callback ni la recuperación de error (quitar el

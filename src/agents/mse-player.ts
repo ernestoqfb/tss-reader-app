@@ -178,14 +178,41 @@ export class MseEngine implements PlaybackEngine {
       // Interrupción del sistema (llamada/Siri/otra app): el SO pausa el
       // elemento sin pasar por nuestro pause(). Solo se reporta con contenido
       // vivo y fuera de pausa propia; el fin natural llega con ended=true.
+      // Gemelo del motor clásico: la pausa externa NO se consolida en el acto —
+      // el 'pause' de interrupción al bloquear pantalla puede ser transitorio y
+      // WebKit/Chrome dejan un auto-resume encolado; ventana de gracia de ~1.2s
+      // y solo si el elemento sigue pausado se reporta la pausa honesta.
       this.audio.addEventListener('pause', () => {
         const a = this.audio;
         if (!a) return;
         if (this._intentionallyPaused || !this._hasCurrent || a.ended) return;
-        this.systemPauseCallback?.();
+        if (this._systemPauseGraceId) return;
+        this._systemPauseGraceId = window.setTimeout(() => {
+          this._systemPauseGraceId = 0;
+          const el = this.audio;
+          if (!el || this._intentionallyPaused || !this._hasCurrent) return;
+          if (el.paused && !el.ended) this.systemPauseCallback?.();
+        }, 1200);
+      });
+      this.audio.addEventListener('playing', () => {
+        this._clearPendingVerifications();
       });
     }
     return this.audio;
+  }
+
+  private _systemPauseGraceId = 0;
+  private _resumeVerifyId = 0;
+
+  private _clearPendingVerifications(): void {
+    if (this._systemPauseGraceId) {
+      clearTimeout(this._systemPauseGraceId);
+      this._systemPauseGraceId = 0;
+    }
+    if (this._resumeVerifyId) {
+      clearTimeout(this._resumeVerifyId);
+      this._resumeVerifyId = 0;
+    }
   }
 
   // Gemelo del PlayerAgent: el <audio> del stream también necesita el gesto en
@@ -281,15 +308,31 @@ export class MseEngine implements PlaybackEngine {
   }
 
   /** Gemelo de scheduleResumeVerification del motor clásico: si tras ~1.5s el
-   *  elemento sigue pausado sin pausa propia, pausa honesta motor + UI. */
-  private scheduleResumeVerification(): void {
-    window.setTimeout(() => {
+   *  elemento sigue pausado sin pausa propia, UN reintento de play() y solo
+   *  después pausa honesta motor + UI. 'playing' desarma la verificación. */
+  private scheduleResumeVerification(retryLeft = true): void {
+    if (this._resumeVerifyId) clearTimeout(this._resumeVerifyId);
+    this._resumeVerifyId = window.setTimeout(() => {
+      this._resumeVerifyId = 0;
       const a = this.audio;
       if (!a || this._intentionallyPaused || !this._hasCurrent) return;
-      if (a.paused) {
-        this.pause();
-        this.playBlockedCallback?.();
+      if (!a.paused) return;
+      if (retryLeft) {
+        // Vigencia: un rechazo tardío (AbortError por teardown/load nuevo) no
+        // debe pausar el stream recién cargado.
+        const gen = this._generation;
+        void a.play().then(
+          () => this.scheduleResumeVerification(false),
+          () => {
+            if (this._intentionallyPaused || this._generation !== gen) return;
+            this.pause();
+            this.playBlockedCallback?.();
+          },
+        );
+        return;
       }
+      this.pause();
+      this.playBlockedCallback?.();
     }, 1500);
   }
 
@@ -306,6 +349,7 @@ export class MseEngine implements PlaybackEngine {
 
   pause(): void {
     this._intentionallyPaused = true;
+    this._clearPendingVerifications();
     this.audio?.pause();
     cancelAnimationFrame(this._rafId);
   }
@@ -500,6 +544,7 @@ export class MseEngine implements PlaybackEngine {
   /** Derriba el stream sin disparar callbacks (equivale al fullStop clásico). */
   private teardownStream(): void {
     cancelAnimationFrame(this._rafId);
+    this._clearPendingVerifications();
     this._intentionallyPaused = true;
     this._hasCurrent = false;
     this._endFired = false;

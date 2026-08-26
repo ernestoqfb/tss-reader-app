@@ -284,7 +284,28 @@ function lastChancePush(): void {
   if (!dirty && !pushTimer && !retryTimer) return;
   const { payload, json } = buildSnapshot();
   if (encodedSize(json) > MAX_SYNC_BYTES) return; // no cabe en keepalive de todos modos
-  void pushProgressMe(payload, { ifMatch: lastEtag ?? undefined, keepalive: true });
+  // La respuesta se captura best-effort (con la pestaña ya muerta el .then no
+  // corre y no pasa nada): sin esto, un keepalive exitoso cambiaba el etag en
+  // la nube pero lastEtag/dirty quedaban viejos, y el siguiente push periódico
+  // nacía en conflicto → pull+merge+re-push, secuencia multi-round-trip que
+  // iOS congela a medias en background.
+  void pushProgressMe(payload, { ifMatch: lastEtag ?? undefined, keepalive: true })
+    .then((res) => {
+      if (!res.success) return; // conflicto u otro error: lo resuelve doPush normal
+      if (res.data.etag) lastEtag = res.data.etag;
+      applyServerNow(res.data.serverNow);
+      // Limpiar dirty SOLO si nada cambió desde el envío y no hay push en vuelo.
+      if (!pushing && buildSnapshot().json === json) {
+        dirty = false;
+        firstDirtyAt = null;
+        clearDebounce();
+        clearRetry();
+        useSyncStatus.getState().markOk();
+      }
+    })
+    .catch(() => {
+      /* pestaña congelada/cerrada o red: el flujo normal reintentará */
+    });
 }
 
 /** Arranca el auto-sync una sola vez. Idempotente. */
