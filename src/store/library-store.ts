@@ -149,18 +149,23 @@ export const useLibraryStore = create<LibraryStore>()(
         ],
       })),
       updateProgress: (id, chapter, paragraph, percent, chunk) => set((s) => ({
-        books: s.books.map(b =>
-          b.id === id
-            ? {
-                ...b,
-                lastReadChapter: chapter,
-                lastReadParagraph: paragraph,
-                ...(percent != null ? { lastReadPercent: percent } : {}),
-                ...(chunk != null ? { lastReadChunk: chunk } : {}),
-                updatedAt: syncedNow(),
-              }
-            : b
-        ),
+        books: s.books.map(b => {
+          if (b.id !== id) return b;
+          // Sin chunk explícito se conserva el guardado SOLO si seguimos en el
+          // mismo párrafo (montaje en frío). Si la posición cambió sin audio
+          // (lectura por scroll, toque en pausa), el chunk viejo pertenece a
+          // OTRO párrafo: arrastrarlo hacía que ▶ arrancara a media frase.
+          const samePos = b.lastReadChapter === chapter && b.lastReadParagraph === paragraph;
+          const nextChunk = chunk != null ? chunk : samePos ? b.lastReadChunk : 0;
+          return {
+            ...b,
+            lastReadChapter: chapter,
+            lastReadParagraph: paragraph,
+            ...(percent != null ? { lastReadPercent: percent } : {}),
+            ...(nextChunk != null ? { lastReadChunk: nextChunk } : {}),
+            updatedAt: syncedNow(),
+          };
+        }),
       })),
       // Merge conservando, por id, la entrada con updatedAt/addedAt más reciente,
       // pero fusionando campos local-only (mergeEntry) y aplicando tombstones en

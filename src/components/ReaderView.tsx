@@ -29,6 +29,11 @@ const MANUAL_SCROLL_GUARD_MS = 3000; // no forzar auto-scroll si el usuario scro
 const PROGRAMMATIC_EPSILON = 4; // px de holgura de llegada
 const PROGRAMMATIC_SAFETY_MS = 3000; // limpia el tracking si el destino nunca se alcanza
 const CORRECTION_MIN_PX = 24; // px: recentrado post-scroll solo si está más descentrado que esto
+// Modo lector (sin audio): tras este reposo del scroll, la posición de lectura
+// pasa al párrafo que cruza la línea de lectura (40% del viewport, el mismo
+// anclaje que usa scrollToActive al reabrir → reabrir muestra la misma vista).
+const READING_SYNC_DEBOUNCE_MS = 600;
+const READING_LINE = 0.4;
 
 export function ReaderView() {
   const { doc } = useDocument();
@@ -41,6 +46,7 @@ export function ReaderView() {
   // (cambia ~cada 15-20s de audio, no a 60fps — re-render barato).
   const chunkIndex = usePlaybackStore((s) => s.chunkIndex);
   const chunkCount = usePlaybackStore((s) => s.chunkCount);
+  const isPlaying = usePlaybackStore((s) => s.isPlaying);
   const bookId = useDocumentStore((s) => s.currentBookId);
   const [showChapters, setShowChapters] = useState(false);
   const showAnnotations = useDocumentStore((s) => s.showAnnotations);
@@ -73,6 +79,7 @@ export function ReaderView() {
   // de pantalla. Mientras dure, el auto-scroll no pelea y se muestra un botón
   // temporal para volver a la lectura en voz.
   const [detached, setDetached] = useState(false);
+  const readingSyncTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const chapter = doc?.chapters[chapterIndex];
   const paragraphs = chapter?.paragraphs ?? [];
@@ -219,6 +226,50 @@ export function ReaderView() {
     el.scrollTo({ top: target, behavior: 'smooth' });
   }, [virtualize, scrollToActive, armProgrammatic]);
 
+  // ── Modo lector: la posición sigue al scroll cuando NO hay audio ─────────
+  // Antes el avance (lastRead* y %) solo se movía con el audio o tocando un
+  // párrafo: leer con scroll no guardaba nada y al reabrir volvía al punto
+  // donde se pausó la voz. Ahora, en pausa, el párrafo que cruza la línea de
+  // lectura pasa a ser la posición actual (persistida + sincronizada por el
+  // efecto de progreso). ▶ arranca desde ahí. Con audio sonando no se toca:
+  // ahí manda la voz y el scroll del usuario solo "despega" la vista.
+  const syncReadingPosition = useCallback(() => {
+    if (readingSyncTimerRef.current) {
+      clearTimeout(readingSyncTimerRef.current);
+      readingSyncTimerRef.current = null;
+    }
+    const el = scrollRef.current;
+    const st = usePlaybackStore.getState();
+    if (!el || st.isPlaying || st.isBuffering) return;
+    const c = el.getBoundingClientRect();
+    const line = c.top + c.height * READING_LINE;
+    let idx: number | null = null;
+    for (const node of el.querySelectorAll<HTMLElement>('.reader-paragraph[data-pidx]')) {
+      const r = node.getBoundingClientRect();
+      if (r.top > line) break; // DOM en orden: el resto queda debajo de la línea
+      idx = Number(node.dataset.pidx);
+    }
+    // Arriba del todo (ningún párrafo llega a la línea): el primero visible.
+    if (idx == null) {
+      const first = el.querySelector<HTMLElement>('.reader-paragraph[data-pidx]');
+      if (!first) return;
+      idx = Number(first.dataset.pidx);
+    }
+    // Final del capítulo: si ya no se puede bajar más, cuenta como leído el
+    // último párrafo (los finales nunca alcanzan la línea del 40%).
+    if (el.scrollTop + el.clientHeight >= el.scrollHeight - 2) {
+      idx = Math.max(idx, (doc?.chapters[st.chapterIndex]?.paragraphs.length ?? 1) - 1);
+    }
+    if (!Number.isFinite(idx) || idx === st.paragraphIndex) return;
+    // Evita que el auto-scroll del cambio de párrafo "jale" la vista: cuenta
+    // como scroll del usuario (guard de 3 s del efecto de posición).
+    lastManualScrollRef.current = Date.now();
+    // seekToParagraph bumpea generación → si había audio pausado cargado, ▶ lo
+    // descarta y carga este párrafo desde el inicio (PlayerBar, rama M4).
+    st.seekToParagraph(st.chapterIndex, idx);
+    st.pause();
+  }, [doc]);
+
   // ── Scroll manual vs programático (clasificación por posición destino) ────
   const handleScroll = useCallback(() => {
     const el = scrollRef.current;
@@ -261,8 +312,31 @@ export function ReaderView() {
     if (Date.now() - programmaticJustClearedRef.current < 200) return;
     // Scroll del usuario: arma el guard y evalúa si nos "despegó" de la lectura.
     lastManualScrollRef.current = Date.now();
+    if (!usePlaybackStore.getState().isPlaying) {
+      // Sin audio no hay "lectura en voz" de la cual despegarse: la posición
+      // sigue al scroll (modo lector).
+      setDetached(false);
+      if (readingSyncTimerRef.current) clearTimeout(readingSyncTimerRef.current);
+      readingSyncTimerRef.current = setTimeout(syncReadingPosition, READING_SYNC_DEBOUNCE_MS);
+      return;
+    }
     setDetached(!isActiveVisible());
-  }, [viewportH, isActiveVisible, virtualize, clearProgrammatic, correctAfterProgrammatic]);
+  }, [viewportH, isActiveVisible, virtualize, clearProgrammatic, correctAfterProgrammatic, syncReadingPosition]);
+
+  // Salir de la app / cambiar de pestaña a media espera del debounce: fija la
+  // posición YA para que el flush de auto-sync (visibilitychange) la lleve.
+  useEffect(() => {
+    const onHide = () => {
+      if (document.visibilityState === 'hidden' && readingSyncTimerRef.current) syncReadingPosition();
+    };
+    document.addEventListener('visibilitychange', onHide);
+    window.addEventListener('pagehide', onHide);
+    return () => {
+      document.removeEventListener('visibilitychange', onHide);
+      window.removeEventListener('pagehide', onHide);
+      if (readingSyncTimerRef.current) clearTimeout(readingSyncTimerRef.current);
+    };
+  }, [syncReadingPosition]);
 
   useEffect(() => {
     if (!scrollRef.current) return;
@@ -414,6 +488,8 @@ export function ReaderView() {
 
   // ── Regreso a la biblioteca ───────────────────────────────────────────────
   const closeReader = useCallback(() => {
+    // Modo lector: si el scroll aún no se asentó, guarda la posición antes de cerrar.
+    if (readingSyncTimerRef.current) syncReadingPosition();
     playerAgent.fullStop();
     // A2: invalida cualquier carga TTS en vuelo. Sin este bump, un fetch que
     // resuelve DESPUÉS de cerrar el libro pasaría los guards de generación y
@@ -421,7 +497,7 @@ export function ReaderView() {
     usePlaybackStore.getState().bumpGeneration();
     usePlaybackStore.getState().stop();
     useDocumentStore.getState().unloadDocument();
-  }, []);
+  }, [syncReadingPosition]);
 
   // El botón atrás del navegador debe volver a la biblioteca, no salir de la
   // app: al abrir un libro se apila un estado de historial; popstate lo cierra.
@@ -440,7 +516,7 @@ export function ReaderView() {
   const bottomSpacer = virtualize ? (total - end) * EST_PARAGRAPH_HEIGHT : 0;
 
   return (
-    <div className="reader-view">
+    <div className={`reader-view${isPlaying ? '' : ' is-reading'}`}>
       <div className="reader-body">
         <ChapterList
           chapters={doc.chapters}
@@ -491,6 +567,7 @@ export function ReaderView() {
                   <div
                     key={p.id}
                     ref={isActivePar ? activeRef : undefined}
+                    data-pidx={i}
                     className={`reader-paragraph${isActivePar ? ' active' : ''}`}
                     role="button"
                     tabIndex={0}
@@ -508,6 +585,15 @@ export function ReaderView() {
                 );
               })}
               {bottomSpacer > 0 && <div style={{ height: bottomSpacer }} aria-hidden="true" />}
+              {chapterIndex < doc.chapters.length - 1 && (
+                <button
+                  type="button"
+                  className="reader-next-chapter"
+                  onClick={() => handleChapterSelect(chapterIndex + 1)}
+                >
+                  Siguiente capítulo · {doc.chapters[chapterIndex + 1]?.title} →
+                </button>
+              )}
               <p className="reader-hint">
                 toca un párrafo para saltar ahí · la lectura continúa sola
               </p>
