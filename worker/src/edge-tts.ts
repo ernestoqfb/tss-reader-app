@@ -1,47 +1,28 @@
 import { buildSSML } from './ssml-builder';
 import type { TTSEngine } from './types';
+import { TRUSTED_CLIENT_TOKEN, generateMuid, generateSecMsGecV2 } from './edge-drm';
 
 // Edge TTS WebSocket protocol (mirrors the python edge-tts library):
 // - MIME-style text messages with \r\n headers, blank line, then body
 // - Binary frames: 2-byte big-endian header length prefix, header, raw MP3 bytes
-// - Auth via TrustedClientToken + Sec-MS-GEC (DRM clock-based SHA-256 hash)
+// - Auth via TrustedClientToken + Sec-MS-GEC v2 (ver edge-drm.ts)
 
-const TRUSTED_CLIENT_TOKEN = '6A5AA1D4EAFF4E9FB37E23D68491D6F4';
 // Must track a current Edge release — Microsoft 403s stale Sec-MS-GEC-Version values
-// (kept in sync with the python edge-tts lib's constants.py)
+// (kept in sync with the python edge-tts lib's constants.py). Desde dic-2026 el
+// prefijo es "2-" y el token es el v2 (CS64 + SHA-256 alterado): con "1-" o con
+// el SHA-256 plano el handshake da 403.
 const CHROMIUM_FULL_VERSION = '143.0.3650.75';
 const CHROMIUM_MAJOR = CHROMIUM_FULL_VERSION.split('.')[0];
+const SEC_MS_GEC_VERSION = `2-${CHROMIUM_FULL_VERSION}`;
 // NOTE: Workers' fetch() rejects wss:// — the WebSocket upgrade is requested over https://
 const EDGE_TTS_WS_URL =
   'https://speech.platform.bing.com/consumer/speech/synthesize/readaloud/edge/v1';
-
-// Windows epoch offset (seconds between 1601-01-01 and 1970-01-01)
-const WIN_EPOCH_OFFSET = 11644473600;
 
 interface EdgeWordBoundary {
   wordIndex: number;
   text: string;
   offsetMs: number;
   durationMs: number;
-}
-
-async function generateSecMsGec(): Promise<string> {
-  // Ticks: seconds since Windows epoch, in 100-ns units, rounded DOWN
-  // to the nearest 5 minutes. BigInt is required — the value (~1.3e17)
-  // exceeds Number.MAX_SAFE_INTEGER and float math corrupts the hash input.
-  let secs = BigInt(Math.floor(Date.now() / 1000)) + BigInt(WIN_EPOCH_OFFSET);
-  secs -= secs % 300n;
-  const ticks = secs * 10_000_000n;
-
-  const strToHash = `${ticks.toString()}${TRUSTED_CLIENT_TOKEN}`;
-  const digest = await crypto.subtle.digest(
-    'SHA-256',
-    new TextEncoder().encode(strToHash),
-  );
-  return Array.from(new Uint8Array(digest))
-    .map((b) => b.toString(16).padStart(2, '0'))
-    .join('')
-    .toUpperCase();
 }
 
 function uuidNoDashes(): string {
@@ -72,11 +53,11 @@ export const edgeTTS: TTSEngine = {
   }> {
     const ssml = buildSSML(text, voiceId, speed);
 
-    const secMsGec = await generateSecMsGec();
+    const secMsGec = generateSecMsGecV2();
     const wsUrl =
       `${EDGE_TTS_WS_URL}?TrustedClientToken=${TRUSTED_CLIENT_TOKEN}` +
       `&Sec-MS-GEC=${secMsGec}` +
-      `&Sec-MS-GEC-Version=1-${CHROMIUM_FULL_VERSION}` +
+      `&Sec-MS-GEC-Version=${SEC_MS_GEC_VERSION}` +
       `&ConnectionId=${uuidNoDashes()}`;
 
     // Cloudflare Workers: open a client WebSocket via fetch upgrade.
@@ -89,6 +70,7 @@ export const edgeTTS: TTSEngine = {
         Origin: 'chrome-extension://jdiccldimpdaibmpdkjnbmckianbfold',
         'Accept-Encoding': 'gzip, deflate, br, zstd',
         'Accept-Language': 'en-US,en;q=0.9',
+        Cookie: `muid=${generateMuid()};`,
         'User-Agent':
           `Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) ` +
           `Chrome/${CHROMIUM_MAJOR}.0.0.0 Safari/537.36 Edg/${CHROMIUM_MAJOR}.0.0.0`,
