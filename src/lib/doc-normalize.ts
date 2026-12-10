@@ -16,6 +16,11 @@ import type { Chapter, ExtractedDoc, Paragraph } from '../types';
 // h4+, fragmentos ≤ 2 chars) y porque un <div> que envuelve un solo <p> deja
 // ese texto DUPLICADO en párrafos consecutivos (se salta el duplicado).
 
+// OJO — contrato con LibraryEntry.paragraphLayout (= 2): cualquier cambio a
+// estas reglas que altere QUÉ párrafos se quitan cambia el "espacio limpio".
+// Si ya se publicó, hay que subir la versión de layout y mapear desde la
+// anterior; si no, posiciones y notas guardadas quedarían corridas.
+
 const strip = (s: string): string => s.replace(/\s+/g, '');
 const MIN_COVERAGE = 0.85; // fracción del contenedor que deben cubrir sus hijos
 const MAX_GAP = 2000; // chars (sin espacios) tolerados entre hijos / al final

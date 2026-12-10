@@ -189,8 +189,13 @@ export const useLibraryStore = create<LibraryStore>()(
             ...(percent != null ? { lastReadPercent: percent } : {}),
             ...(nextChunk != null ? { lastReadChunk: nextChunk } : {}),
             updatedAt: now,
-            // Si ya estaba en espacio limpio, sigue estándolo: renueva el sello.
-            ...(hasCleanLayout(b) ? { layoutStamp: now } : {}),
+            // Todo progreso que escribe ESTE código está en el espacio limpio
+            // (Library normaliza el doc en cada apertura; los imports nuevos ya
+            // nacen limpios): marca + sello siempre. Si se renovara solo cuando
+            // ya era limpio, un pull de una PWA vieja a mitad de lectura dejaba
+            // los guardados siguientes sin sello y se re-reubicaban al reabrir.
+            paragraphLayout: 2,
+            layoutStamp: now,
           };
         }),
       })),

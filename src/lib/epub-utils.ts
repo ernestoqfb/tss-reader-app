@@ -210,9 +210,25 @@ const BLOCK_SELECTOR = BLOCK_TAGS.join(',');
  */
 export function collectBlockTexts(root: any): string[] {
   const out: string[] = [];
-  const push = (t: string | null | undefined) => {
-    const v = (t ?? '').trim();
+  // <br> se marca con U+2028 (no con \n) para distinguir un salto REAL de los
+  // saltos de formato del código fuente, que caen a media oración.
+  const BR = '\u2028';
+  const LONG_BLOCK = 1200; // chars: un bloque más largo con <br> se parte por ellos
+  const pushOne = (t: string) => {
+    const v = t.replace(/\u2028/g, '\n').trim();
     if (v.length > 2) out.push(v);
+  };
+  const push = (t: string | null | undefined) => {
+    const v = t ?? '';
+    // Un bloque (o texto suelto) largo hecho de líneas con <br> — texto
+    // corrido maquetado con <br>, no un verso — sería un párrafo de cientos de
+    // chunks: cada línea es un párrafo. Los cortos (poemas, direcciones) se
+    // quedan juntos con \n.
+    if (v.length > LONG_BLOCK && v.includes(BR)) {
+      for (const line of v.split(/\u2028+/)) pushOne(line);
+    } else {
+      pushOne(v);
+    }
   };
   const hasBlockInside = (el: any): boolean =>
     typeof el?.querySelector === 'function' && el.querySelector(BLOCK_SELECTOR) != null;
@@ -222,7 +238,7 @@ export function collectBlockTexts(root: any): string[] {
     if (node.nodeType === 3) return node.textContent ?? '';
     if (node.nodeType !== 1) return '';
     const tag = String(node.localName || node.nodeName || '').toLowerCase();
-    if (tag === 'br') return '\n';
+    if (tag === 'br') return BR;
     let out = '';
     for (const child of Array.from<any>(node.childNodes ?? [])) out += textWithBreaks(child);
     return out;
