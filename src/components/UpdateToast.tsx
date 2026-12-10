@@ -8,6 +8,7 @@ import {
   sessionNeedsLogin,
   isApplyingUpdate,
   updateFailed,
+  reloadIsStalled,
 } from '../lib/sw-update';
 import { IconClose, IconUp } from './icons';
 
@@ -32,6 +33,7 @@ export function UpdateToast() {
   // detectada TRAS recargar (misma versión) también llega aquí.
   const busy = useSyncExternalStore(subscribeSwUpdate, isApplyingUpdate);
   const failed = useSyncExternalStore(subscribeSwUpdate, updateFailed) || noUpdater;
+  const stalled = useSyncExternalStore(subscribeSwUpdate, reloadIsStalled);
 
   // Sesión de Access expirada (detectada por el chequeo de sw.js): sin
   // re-entrar no llegan ni updates ni API. Recargar navega → Access intercepta
@@ -88,7 +90,9 @@ export function UpdateToast() {
         <IconUp />{' '}
         {busy
           ? 'Actualizando…'
-          : noUpdater
+          : stalled
+            ? 'La recarga no terminó — toca para reintentar'
+            : noUpdater
             ? 'No se pudo actualizar — cierra y reabre la app'
             : failed
               ? 'No se pudo actualizar — toca para reintentar o cierra y reabre la app'

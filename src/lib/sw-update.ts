@@ -39,7 +39,14 @@ const PAGE_BUILD = `${__APP_COMMIT__}@${__APP_BUILD_ID__}`;
 const INSTALL_WAIT_MS = 30_000; // precache en 4G lento puede tardar
 const ACTIVATE_WAIT_MS = 10_000;
 const NETWORK_WAIT_MS = 10_000; // fetch de sw.js / registration.update()
-const RELOAD_WATCHDOG_MS = 8_000; // si tras pedir recargar la página sigue viva
+const RELOAD_STALL_MS = 15_000; // tras pedir recargar, la página sigue visible
+
+// Estado de la PÁGINA para decidir recargas sin adivinar:
+let unloading = false; // pagehide: la recarga ya está en curso
+let reloadStalled = false; // se pidió recargar y la página sigue viva y visible
+// Hubo controllerchange en la vida de esta página: el SW que controla ya es
+// otro y este JS es de la versión anterior → siempre hay que recargar.
+let controllerChanged = false;
 
 /** Promesa con tope de tiempo: en WebKit standalone y redes inestables
  *  fetch()/update() pueden no resolver nunca — el botón quedaría ocupado. */
@@ -91,27 +98,37 @@ function clearApplyMark(): void {
 
 // ÚNICA vía de recarga (la del toque y la de workbox-window vía onNeedReload):
 // sin esto, controllerchange + el 'controlling' de workbox recargaban 2-3 veces.
+// Una recarga pedida nunca se "des-pide": volver a llamar location.reload()
+// reiniciaría una navegación lenta en curso. Si a los 15 s la página sigue
+// visible y sin pagehide, la UI ofrece reintentar y ESE toque recarga directo.
 let reloading = false;
 function guardedReload(why: string): void {
   if (reloading) return;
   reloading = true;
   diag('sw-apply-reload', why);
   window.location.reload();
-  // Vigilante: si la recarga no ocurre (el navegador la ignoró), no dejar el
-  // botón ocupado para siempre — se ofrece reintentar.
   window.setTimeout(() => {
-    diag('sw-apply-failed', 'recarga-no-ocurrio');
-    reloading = false;
+    if (unloading || document.visibilityState !== 'visible') return;
+    diag('sw-reload-lenta');
+    reloadStalled = true;
     applying = false;
-    inFlight = null;
-    applyFailed = true;
     notify();
-  }, RELOAD_WATCHDOG_MS);
+  }, RELOAD_STALL_MS);
 }
 
 export function initSwUpdate(): void {
   if (registered) return; // idempotente
   registered = true;
+  window.addEventListener('pagehide', () => {
+    unloading = true;
+  });
+  try {
+    navigator.serviceWorker?.addEventListener('controllerchange', () => {
+      controllerChanged = true;
+    });
+  } catch {
+    /* sin SW */
+  }
   try {
     registerSW({
       onNeedRefresh() {
@@ -216,6 +233,11 @@ export function updateFailed(): boolean {
   return applyFailed;
 }
 
+/** Se pidió recargar y la página sigue aquí: la UI ofrece reintentar. */
+export function reloadIsStalled(): boolean {
+  return reloadStalled;
+}
+
 /** La sesión de Cloudflare Access expiró (el chequeo de sw.js recibe 302 al
  *  login): la PWA no puede ni actualizar ni hablar con la API hasta re-entrar.
  *  La UI debe ofrecer recargar — la navegación pasa por el login de Access. */
@@ -264,6 +286,15 @@ let inFlight: Promise<void> | null = null;
  * Toda falla rechaza la promesa para que la UI lo muestre (B9).
  */
 export function applyUpdate(): Promise<void> {
+  if (reloadStalled) {
+    // Toque explícito tras una recarga que no terminó: recargar directo.
+    diag('sw-reload-reintento');
+    reloadStalled = false;
+    applying = true;
+    notify();
+    window.location.reload();
+    return Promise.resolve();
+  }
   if (inFlight) return inFlight;
   applyFailed = false; // reintento: se limpia la falla anterior
   inFlight = doApply().catch((err) => {
@@ -296,7 +327,7 @@ async function doApply(): Promise<void> {
     // El nuevo ya está activo (se activó solo al cerrarse la app u otra
     // ventana lo activó) pero esta página corre con el anterior: recargar.
     const active = reg.active;
-    if (active && navigator.serviceWorker.controller !== active) {
+    if (controllerChanged || (active && navigator.serviceWorker.controller !== active)) {
       writeApplyMark();
       guardedReload('activo-sin-controlar');
       return;
@@ -334,7 +365,7 @@ async function doApply(): Promise<void> {
     waiting = reg.waiting;
     // El nuevo pudo instalarse y activarse directo (sin clientes que lo
     // retengan): activo distinto del que controla la página = hay que recargar.
-    if (!waiting && reg.active && navigator.serviceWorker.controller !== reg.active) {
+    if (!waiting && (controllerChanged || (reg.active && navigator.serviceWorker.controller !== reg.active))) {
       writeApplyMark();
       guardedReload('activo-sin-controlar');
       return;
