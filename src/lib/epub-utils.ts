@@ -225,7 +225,23 @@ export function collectBlockTexts(root: any): string[] {
     // chunks: cada línea es un párrafo. Los cortos (poemas, direcciones) se
     // quedan juntos con \n.
     if (v.length > LONG_BLOCK && v.includes(BR)) {
-      for (const line of v.split(/\u2028+/)) pushOne(line);
+      // Líneas muy cortas ("No", "Sí", "II") se pegan a la vecina en vez de
+      // perderse por el filtro de > 2 chars de pushOne.
+      const merged: string[] = [];
+      let carry = '';
+      for (const raw of v.split(/\u2028+/)) {
+        const line = raw.trim();
+        if (!line) continue;
+        if (line.replace(/\s+/g, '').length <= 2) {
+          if (merged.length) merged[merged.length - 1] += ` ${line}`;
+          else carry = carry ? `${carry} ${line}` : line;
+          continue;
+        }
+        merged.push(carry ? `${carry} ${line}` : line);
+        carry = '';
+      }
+      if (carry) merged.push(carry);
+      for (const line of merged) pushOne(line);
     } else {
       pushOne(v);
     }
@@ -261,8 +277,10 @@ export function collectBlockTexts(root: any): string[] {
       if (tag === 'br') {
         // Texto suelto partido con <br> (capítulos sin <p>): cada línea es un
         // párrafo, como hacía el respaldo por saltos — si no, todo el capítulo
-        // quedaba en UN párrafo gigante junto a su único encabezado.
-        flush();
+        // quedaba en UN párrafo gigante junto a su único encabezado. Una línea
+        // muy corta ("No", "II") no se corta sola: sigue con la siguiente.
+        if (run.replace(/\s+/g, '').length > 2) flush();
+        else if (run.trim()) run += ' ';
         continue;
       }
       if (hasBlockInside(node)) {

@@ -39,12 +39,24 @@ export interface LibraryEntry {
    *  copia con `...b`) pero al guardar progreso cambia updatedAt sin tocar este
    *  sello: el desajuste delata índices escritos en el espacio VIEJO. */
   layoutStamp?: number;
+  /** "cap:párrafo" de la última posición escrita por este código. Una PWA vieja
+   *  que solo ABRE el libro reescribe la misma posición (y cambia updatedAt):
+   *  si cap:párrafo no cambió, los índices siguen siendo los limpios. */
+  layoutPos?: string;
 }
+
+const posKey = (chapter?: number, paragraph?: number): string | undefined =>
+  chapter != null && paragraph != null ? `${chapter}:${paragraph}` : undefined;
 
 /** ¿Los índices lastRead* de esta entrada están en el espacio LIMPIO? Solo si
  *  la marca existe y el sello coincide con el último guardado (ver layoutStamp). */
 export function hasCleanLayout(b: LibraryEntry): boolean {
-  return b.paragraphLayout === 2 && b.layoutStamp === (b.updatedAt ?? b.addedAt);
+  if (b.paragraphLayout !== 2) return false;
+  if (b.layoutStamp === (b.updatedAt ?? b.addedAt)) return true;
+  // Sello viejo pero misma posición que dejó este código: una PWA vieja solo
+  // abrió/cerró el libro sin moverse → los índices siguen en espacio limpio.
+  const key = posKey(b.lastReadChapter, b.lastReadParagraph);
+  return key != null && b.layoutPos === key;
 }
 
 /** Lápida de un libro borrado (M9). Viaja en el snapshot para que el borrado se
@@ -196,6 +208,7 @@ export const useLibraryStore = create<LibraryStore>()(
             // los guardados siguientes sin sello y se re-reubicaban al reabrir.
             paragraphLayout: 2,
             layoutStamp: now,
+            layoutPos: posKey(chapter, paragraph),
           };
         }),
       })),
@@ -261,6 +274,7 @@ export const useLibraryStore = create<LibraryStore>()(
                 paragraphLayout: 2,
                 updatedAt: now,
                 layoutStamp: now,
+                layoutPos: pos ? posKey(pos.chapter, pos.paragraph) : posKey(b.lastReadChapter, b.lastReadParagraph),
               };
         }),
       })),
