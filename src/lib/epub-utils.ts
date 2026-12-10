@@ -218,18 +218,21 @@ export function collectBlockTexts(root: any): string[] {
     const v = t.replace(/\u2028/g, '\n').trim();
     if (v.length > 2) out.push(v);
   };
-  const push = (t: string | null | undefined) => {
+  const push = (t: string | null | undefined, lineBreaksAreParagraphs = false) => {
     const v = t ?? '';
     // Un bloque (o texto suelto) largo hecho de líneas con <br> — texto
     // corrido maquetado con <br>, no un verso — sería un párrafo de cientos de
     // chunks: cada línea es un párrafo. Los cortos (poemas, direcciones) se
-    // quedan juntos con \n.
-    if (v.length > LONG_BLOCK && v.includes(BR)) {
+    // quedan juntos con \n. Para texto SUELTO (fuera de todo bloque) y <pre>,
+    // los saltos del código fuente también separan párrafos — es lo que hacía
+    // el respaldo por \n del extractor viejo; en un <p> NO (caen a media oración).
+    const sep = v.includes(BR) ? /\u2028+/ : lineBreaksAreParagraphs && v.includes('\n') ? /\n+/ : null;
+    if (v.length > LONG_BLOCK && sep) {
       // Líneas muy cortas ("No", "Sí", "II") se pegan a la vecina en vez de
       // perderse por el filtro de > 2 chars de pushOne.
       const merged: string[] = [];
       let carry = '';
-      for (const raw of v.split(/\u2028+/)) {
+      for (const raw of v.split(sep)) {
         const line = raw.trim();
         if (!line) continue;
         if (line.replace(/\s+/g, '').length <= 2) {
@@ -263,7 +266,7 @@ export function collectBlockTexts(root: any): string[] {
   const walk = (el: any): void => {
     let run = '';
     const flush = () => {
-      push(run);
+      push(run, true); // texto suelto: sus saltos de línea separan párrafos
       run = '';
     };
     const children: any[] = Array.from(el?.childNodes ?? []);
@@ -289,7 +292,7 @@ export function collectBlockTexts(root: any): string[] {
         walk(node);
       } else if (BLOCK_SET.has(tag)) {
         flush();
-        push(textWithBreaks(node));
+        push(textWithBreaks(node), tag === 'pre'); // <pre>: cada línea cuenta
       } else {
         run += textWithBreaks(node); // inline (span, em, a…) dentro del texto
       }
