@@ -139,6 +139,16 @@
   transform: scale(1.1);
 }
 
+/* iOS 26+: WebKit solo deja la barra de estado sin desenfoque si arriba del
+   viewport hay una caja fixed/sticky, opaca y de ancho completo. El header de
+   la biblioteca no scrollea (el scroll vive en app-main), así que sticky no
+   cambia el layout: solo lo vuelve detectable. */
+.app-header:not(.app-header--embedded) {
+  position: sticky;
+  top: 0;
+  z-index: 30;
+}
+
 /* Safe area iOS: header despejado de la Dynamic Island en la PWA instalada. */
 .app-header {
   padding-top: calc(18px + env(safe-area-inset-top, 0px));
