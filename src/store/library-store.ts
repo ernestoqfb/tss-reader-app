@@ -29,6 +29,11 @@ export interface LibraryEntry {
   /** true cuando el CONTENIDO completo (ExtractedDoc) ya se subió a la nube por
    *  identidad; evita re-subir el libro en cada push de progreso (auto-sync). */
   bookPushed?: boolean;
+  /** 2 = los índices lastRead* ya están en el espacio del documento LIMPIO (sin
+   *  párrafos contenedor duplicados, ver doc-normalize). Viaja en el sync junto
+   *  con los índices, así que la reubicación se hace UNA sola vez aunque el libro
+   *  se abra en varios dispositivos. */
+  paragraphLayout?: number;
 }
 
 /** Lápida de un libro borrado (M9). Viaja en el snapshot para que el borrado se
@@ -94,6 +99,8 @@ interface LibraryStore {
   /** Marca que el contenido del libro ya se subió a la nube (auto-sync). No
    *  toca updatedAt para no disparar un push de progreso extra. */
   markBookPushed: (id: string) => void;
+  /** Fija posición ya reubicada + marca paragraphLayout=2 (migración de párrafos). */
+  setMigratedPosition: (id: string, chapter: number, paragraph: number, chunk: number) => void;
 }
 
 /** Fusiona dos entradas del MISMO libro (misma id) sin perder campos locales
@@ -217,6 +224,13 @@ export const useLibraryStore = create<LibraryStore>()(
           tombstones: Array.from(tombById.values()),
         };
       }),
+      setMigratedPosition: (id, chapter, paragraph, chunk) => set((s) => ({
+        books: s.books.map((b) =>
+          b.id === id
+            ? { ...b, lastReadChapter: chapter, lastReadParagraph: paragraph, lastReadChunk: chunk, paragraphLayout: 2, updatedAt: syncedNow() }
+            : b,
+        ),
+      })),
       markBookPushed: (id) => set((s) => ({
         books: s.books.map((b) => (b.id === id ? { ...b, bookPushed: true } : b)),
       })),

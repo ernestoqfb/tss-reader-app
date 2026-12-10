@@ -196,8 +196,26 @@ export function PlayerBar({ doc }: PlayerBarProps) {
     queueEpoch: number;
     // Contador de chunks pre-calentados por warmRemaining (solo diagnóstico).
     warmCount: number;
+    // Prefijo de palabras por chunk (memo perezoso de chunkWordStart).
+    wordStarts?: number[];
   }
   const chainRef = useRef<ChunkChain | null>(null);
+
+  /** Palabras del párrafo ANTES del chunk `idx`: prefijo fijo calculado del
+   *  texto de los chunks. El karaoke lo usa en lugar del acumulador mutable
+   *  `wordOffset`: dos contadores que avanzan por separado (nextIndex y
+   *  wordOffset) bastaba que divergieran UNA vez en un párrafo de cientos de
+   *  chunks para que el índice global saliera del párrafo y el resaltado
+   *  desapareciera el resto del párrafo (campo, dic-2026, Deep Work cap. 8). */
+  const chunkWordStart = (chain: ChunkChain, idx: number): number => {
+    if (!chain.wordStarts) {
+      const starts = [0];
+      for (const c of chain.chunks) starts.push(starts[starts.length - 1] + c.text.split(/\s+/).filter(Boolean).length);
+      chain.wordStarts = starts;
+    }
+    const i = Math.max(0, Math.min(idx, chain.wordStarts.length - 1));
+    return chain.wordStarts[i];
+  };
   // Último reintento de play() en background (playBlocked con pantalla
   // apagada): máximo uno por ventana de 10s para no ciclar contra un rechazo
   // persistente.
@@ -817,7 +835,11 @@ export function PlayerBar({ doc }: PlayerBarProps) {
     playerAgent.setWordChangeCallback((wordIndex) => {
       // El índice llega relativo al CHUNK sonando; el karaoke usa índices
       // globales del párrafo → se suma el offset de chunks ya reproducidos.
-      const offset = chainRef.current?.wordOffset ?? 0;
+      // El chunk SONANDO es nextIndex-1 en todos los caminos (playChunkFromChain
+      // incrementa antes de load(); el swap pre-encolado incrementa en el
+      // chunkStartCallback antes de los ticks del chunk nuevo).
+      const chain = chainRef.current;
+      const offset = chain ? chunkWordStart(chain, chain.nextIndex - 1) : 0;
       usePlaybackStore.getState().setWordIndex(offset + wordIndex);
     });
 
@@ -884,6 +906,11 @@ export function PlayerBar({ doc }: PlayerBarProps) {
       chain.nextIndex += 1;
       usePlaybackStore.getState().setChunkPos(chain.nextIndex - 1, chain.chunks.length);
       persistChunkProgress(chain.nextIndex - 1);
+      // Re-afirma 'ready' con los timings del chunk que REALMENTE arrancó (mismo
+      // contrato que playChunkFromChain): si algo degradó el estado del párrafo
+      // (pre-carga tardía, error de warm), el karaoke se recupera en el
+      // siguiente cruce de chunk en vez de quedar apagado todo el párrafo.
+      setParagraphTiming(meta.paragraphId, { status: 'ready', timings });
       void queueUpcoming(chain);
     });
 

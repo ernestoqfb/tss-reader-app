@@ -4,7 +4,9 @@ import { useLibraryStore } from '../store/library-store';
 import type { LibraryEntry } from '../store/library-store';
 import { useDocumentStore } from '../store/document-store';
 import { usePlaybackStore } from '../store/playback-store';
-import { loadDoc, deleteDoc } from '../lib/library-docs';
+import { loadDoc, saveDoc, deleteDoc } from '../lib/library-docs';
+import { normalizeDoc } from '../lib/doc-normalize';
+import { useAnnotationsStore } from '../store/annotations-store';
 import { SyncPanel } from './SyncPanel';
 import { ImportDropzone } from './ImportDropzone';
 import '../styles/library.css';
@@ -42,10 +44,33 @@ export function Library() {
   const handleOpen = useCallback(async (id: string) => {
     setOpenError(null);
     try {
-      const doc = await loadDoc(id);
-      if (!doc) {
+      const rawDoc = await loadDoc(id);
+      if (!rawDoc) {
         setOpenError('No se encontró el contenido guardado de este libro. Vuelve a importar el archivo.');
         return;
+      }
+      // Limpia párrafos contenedor duplicados de imports viejos (ver
+      // doc-normalize) y reubica posición/anotaciones al documento limpio.
+      const norm = normalizeDoc(rawDoc);
+      const doc = norm.doc;
+      if (norm.changed) {
+        saveDoc(id, doc).catch((err) => console.error('No se pudo guardar el libro limpio', err));
+        const entry = useLibraryStore.getState().books.find((b) => b.id === id);
+        if (entry && entry.paragraphLayout !== 2 && entry.lastReadChapter != null && entry.lastReadParagraph != null) {
+          const pos = norm.remapPosition(entry.lastReadChapter, entry.lastReadParagraph, entry.lastReadChunk ?? 0);
+          useLibraryStore.getState().setMigratedPosition(id, entry.lastReadChapter, pos.paragraph, pos.chunk);
+        }
+        // Anotaciones (locales): idempotente por extracto — si el párrafo en su
+        // índice del doc LIMPIO ya coincide, ya estaba reubicada.
+        const starts = (text: string | undefined, excerpt: string) =>
+          !!text && text.trim().startsWith(excerpt.replace(/…$/, ''));
+        useAnnotationsStore.getState().remapBook(id, (a) => {
+          const clean = doc.chapters[a.chapterIndex]?.paragraphs[a.paragraphIndex]?.text;
+          if (starts(clean, a.excerpt)) return null;
+          const old = rawDoc.chapters[a.chapterIndex]?.paragraphs[a.paragraphIndex]?.text;
+          if (!starts(old, a.excerpt)) return null;
+          return norm.newParagraphIndex(a.chapterIndex, a.paragraphIndex);
+        });
       }
       useDocumentStore.setState({ doc, isLoading: false, error: null, currentBookId: id });
       const book = useLibraryStore.getState().books.find((b) => b.id === id);

@@ -53,7 +53,16 @@ export async function prefetchNext(doc: ExtractedDoc): Promise<void> {
         if (!result.success) return;
       }
       // Mark as cached (audio/timings live in the cache; 'ready' is reserved for real in-memory timings)
-      usePlaybackStore.getState().setParagraphTiming(paragraph.id, { status: 'cached' });
+      // SOLO si sigue en 'fetching': si el párrafo ya empezó a SONAR mientras
+      // esta pre-carga bajaba sus chunks, su estado es 'ready' y pisarlo con
+      // 'cached' apagaba el karaoke el resto del párrafo (los cruces de chunk
+      // pre-encolados no re-escriben 'ready'). En párrafos de cientos de chunks
+      // la pre-carga terminaba MUCHO después → "tras un buen rato se pierde el
+      // karaoke" (bug de campo dic-2026, Deep Work cap. 8).
+      const current = usePlaybackStore.getState().timingsByParagraph.get(paragraph.id);
+      if (current?.status === 'fetching') {
+        usePlaybackStore.getState().setParagraphTiming(paragraph.id, { status: 'cached' });
+      }
     })();
   }
 }

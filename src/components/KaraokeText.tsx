@@ -1,3 +1,4 @@
+import { useMemo } from 'react';
 import { useKaraoke } from '../hooks/useKaraoke';
 import { tokenize } from '../lib/tokenizer';
 import type { Paragraph } from '../types';
@@ -12,8 +13,12 @@ interface KaraokeTextProps {
 }
 
 export function KaraokeText({ paragraph, isCurrent = true }: KaraokeTextProps) {
-  const { wordIndex, isActive } = useKaraoke(paragraph.id, isCurrent);
-  const tokens = tokenize(paragraph.text);
+  const { wordIndex: rawWordIndex, isActive } = useKaraoke(paragraph.id, isCurrent);
+  // Tokenizar en cada palabra re-escaneaba el párrafo completo ~3 veces/s.
+  const tokens = useMemo(() => tokenize(paragraph.text), [paragraph.text]);
+  // Red de seguridad: un índice fuera de rango dejaba el párrafo SIN palabra
+  // resaltada (y el seguimiento fino sin ancla). Se fija a la última palabra.
+  const wordIndex = Math.min(rawWordIndex, Math.max(0, tokens.length - 1));
 
   // NOTA: el auto-scroll ya NO vive aquí. Antes KaraokeText hacía
   // scrollIntoView por PALABRA en cada tick, lo que peleaba con el auto-scroll

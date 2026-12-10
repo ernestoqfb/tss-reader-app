@@ -26,6 +26,9 @@ interface AnnotationsStore {
   addNote: (bookId: string, chapterIndex: number, paragraphIndex: number, paragraphText: string, text: string) => string;
   removeNote: (id: string) => void;
   listNotes: (bookId: string) => Note[];
+  /** Reubica índices de párrafo de un libro (limpieza de párrafos contenedor).
+   *  `remap` devuelve el índice nuevo o null para dejar la anotación como está. */
+  remapBook: (bookId: string, remap: (a: { chapterIndex: number; paragraphIndex: number; excerpt: string }) => number | null) => void;
 }
 
 export const useAnnotationsStore = create<AnnotationsStore>()(
@@ -99,6 +102,15 @@ export const useAnnotationsStore = create<AnnotationsStore>()(
         get()
           .notes.filter((n) => n.bookId === bookId)
           .sort((a, b) => a.chapterIndex - b.chapterIndex || a.paragraphIndex - b.paragraphIndex),
+
+      remapBook: (bookId, remap) => set((s) => {
+        const fix = <T extends Bookmark | Note>(a: T): T => {
+          if (a.bookId !== bookId) return a;
+          const p = remap(a);
+          return p == null || p === a.paragraphIndex ? a : { ...a, paragraphIndex: p };
+        };
+        return { bookmarks: s.bookmarks.map(fix), notes: s.notes.map(fix) };
+      }),
     }),
     { name: 'folio-annotations' },
   ),

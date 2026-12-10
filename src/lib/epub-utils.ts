@@ -100,16 +100,15 @@ export async function extractEPub(
 
       stripNonContent(doc);
 
-      // Try to extract paragraphs from <p> tags first
-      const paraElements = doc.querySelectorAll('p, div, h1, h2, h3');
+      // Bloques "hoja" en orden de documento. Antes: querySelectorAll('p, div,
+      // h1, h2, h3') tomaba también los <div> CONTENEDORES, cuyo textContent es
+      // el capítulo entero → un párrafo gigante duplicado al inicio de cada
+      // capítulo (Deep Work cap. 8: 93k chars) y el % contado doble.
+      const blockTexts = collectBlockTexts(body);
       let paraTexts: string[];
 
-      if (paraElements.length > 1) {
-        paraTexts = [];
-        paraElements.forEach((el: any) => {
-          const t = el?.textContent?.trim();
-          if (t && t.length > 2) paraTexts.push(t);
-        });
+      if (blockTexts.length > 1) {
+        paraTexts = blockTexts;
       } else {
         // Fallback: get all text and split by newlines
         const text = body.textContent || '';
@@ -186,6 +185,62 @@ export async function extractEPub(
 
   book.destroy();
   return { title, author, chapters, coverDataUrl };
+}
+
+// Etiquetas de bloque: cada una es un párrafo SI no contiene otros bloques; si
+// los contiene es un contenedor y se desciende (su texto ya está en los hijos).
+const BLOCK_TAGS = [
+  'p', 'div', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'li', 'blockquote', 'section',
+  'article', 'aside', 'header', 'footer', 'figure', 'figcaption', 'pre', 'dd', 'dt',
+  'td', 'th', 'ul', 'ol', 'dl', 'table', 'tbody', 'thead', 'tr', 'nav', 'main',
+];
+const BLOCK_SET = new Set(BLOCK_TAGS);
+const BLOCK_SELECTOR = BLOCK_TAGS.join(',');
+
+/**
+ * Textos de párrafo en orden de documento: cada bloque SIN bloques adentro es un
+ * párrafo; el texto suelto entre bloques (dentro de un contenedor) también, para
+ * no perderlo. Nunca emite el textContent de un contenedor → sin duplicados.
+ */
+export function collectBlockTexts(root: any): string[] {
+  const out: string[] = [];
+  const push = (t: string | null | undefined) => {
+    const v = (t ?? '').trim();
+    if (v.length > 2) out.push(v);
+  };
+  const hasBlockInside = (el: any): boolean =>
+    typeof el?.querySelector === 'function' && el.querySelector(BLOCK_SELECTOR) != null;
+
+  const walk = (el: any): void => {
+    let run = '';
+    const flush = () => {
+      push(run);
+      run = '';
+    };
+    const children: any[] = Array.from(el?.childNodes ?? []);
+    for (const node of children) {
+      if (node.nodeType === 3) {
+        run += node.textContent ?? '';
+        continue;
+      }
+      if (node.nodeType !== 1) continue;
+      const tag = String(node.localName || node.nodeName || '').toLowerCase();
+      if (hasBlockInside(node)) {
+        // Contenedor (de bloque o inline que envuelve bloques): descender.
+        flush();
+        walk(node);
+      } else if (BLOCK_SET.has(tag)) {
+        flush();
+        push(node.textContent);
+      } else {
+        run += node.textContent ?? ''; // inline (span, em, a…) dentro del texto
+      }
+    }
+    flush();
+  };
+
+  walk(root);
+  return out;
 }
 
 /**
