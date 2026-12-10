@@ -6,6 +6,8 @@ import {
   applyUpdate,
   canApplyUpdate,
   sessionNeedsLogin,
+  isApplyingUpdate,
+  updateFailed,
 } from '../lib/sw-update';
 import { IconClose, IconUp } from './icons';
 
@@ -24,7 +26,12 @@ export function UpdateToast() {
   const expired = useSyncExternalStore(subscribeSwUpdate, sessionNeedsLogin);
   const [dismissed, setDismissed] = useState(false);
   const [expiredDismissed, setExpiredDismissed] = useState(false);
-  const [failed, setFailed] = useState(false);
+  // Sin service worker registrado (botón muerto, B9): falla local inmediata.
+  const [noUpdater, setNoUpdater] = useState(false);
+  // Ocupado / falla viven en el store: sobreviven al re-render y la falla
+  // detectada TRAS recargar (misma versión) también llega aquí.
+  const busy = useSyncExternalStore(subscribeSwUpdate, isApplyingUpdate);
+  const failed = useSyncExternalStore(subscribeSwUpdate, updateFailed) || noUpdater;
 
   // Sesión de Access expirada (detectada por el chequeo de sw.js): sin
   // re-entrar no llegan ni updates ni API. Recargar navega → Access intercepta
@@ -58,16 +65,13 @@ export function UpdateToast() {
   const handleApply = async () => {
     // Sin actualizador real → botón muerto: da feedback en lugar de no hacer nada.
     if (!canApplyUpdate()) {
-      setFailed(true);
+      setNoUpdater(true);
       return;
     }
-    try {
-      // Camino feliz: activa el SW nuevo y recarga (la promesa no llega a
-      // resolver porque la página se recarga). Si falla, cae al catch.
-      await applyUpdate();
-    } catch {
-      setFailed(true);
-    }
+    // Camino feliz: activa el SW nuevo y recarga. Toques repetidos reciben la
+    // misma operación en curso. Si falla, el store marca la falla y el aviso
+    // la muestra (tocar de nuevo reintenta).
+    await applyUpdate().catch(() => undefined);
   };
 
   return (
@@ -76,12 +80,17 @@ export function UpdateToast() {
         type="button"
         className="update-toast-action"
         onClick={handleApply}
-        disabled={failed}
+        disabled={busy || noUpdater}
+        aria-busy={busy}
       >
         <IconUp />{' '}
-        {failed
-          ? 'No se pudo actualizar — cierra y reabre la app'
-          : 'Versión nueva disponible — toca para actualizar'}
+        {busy
+          ? 'Actualizando…'
+          : noUpdater
+            ? 'No se pudo actualizar — cierra y reabre la app'
+            : failed
+              ? 'No se pudo actualizar — toca para reintentar o cierra y reabre la app'
+              : 'Versión nueva disponible — toca para actualizar'}
       </button>
       <button
         type="button"

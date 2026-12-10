@@ -27,30 +27,38 @@ const notify = () => listeners.forEach((l) => l());
 // quedarse en una versión vieja indefinidamente sin mostrar nunca el toast.
 const SW_CHECK_INTERVAL_MS = 60 * 60 * 1000; // 1h
 
-// Marca de "intenté actualizar y recargué" (sobrevive a la recarga). Si tras
-// recargar el MISMO SW sigue esperando, la activación falló: en vez de volver a
-// ofrecer el toque (bucle), la UI pide cerrar y reabrir la app.
+// Marca de "intenté actualizar" (sobrevive a la recarga) con la versión de la
+// PÁGINA que lo intentó. scriptURL no sirve (es /sw.js en todos los builds):
+// tras recargar, si la página sigue en la MISMA versión y hay SW esperando, la
+// activación falló → la UI lo dice en vez de volver a ofrecer el toque (bucle).
+// Si la versión cambió, salió bien y la marca se borra.
 const APPLY_MARK_KEY = 'folio-sw-apply';
 const APPLY_MARK_TTL_MS = 2 * 60 * 1000;
+const PAGE_BUILD = `${__APP_COMMIT__}@${__APP_BUILDTIME__}`;
 const INSTALL_WAIT_MS = 30_000; // precache en 4G lento puede tardar
 const ACTIVATE_WAIT_MS = 10_000;
 
-function readApplyMark(): { at: number; script: string } | null {
+function readApplyMark(): { at: number; from: string } | null {
   try {
     const raw = sessionStorage.getItem(APPLY_MARK_KEY);
     if (!raw) return null;
-    const m = JSON.parse(raw) as { at: number; script: string };
+    const m = JSON.parse(raw) as { at: number; from: string };
     return Date.now() - m.at < APPLY_MARK_TTL_MS ? m : null;
   } catch {
     return null;
   }
 }
-function writeApplyMark(script: string): void {
+function writeApplyMark(): void {
   try {
-    sessionStorage.setItem(APPLY_MARK_KEY, JSON.stringify({ at: Date.now(), script }));
+    sessionStorage.setItem(APPLY_MARK_KEY, JSON.stringify({ at: Date.now(), from: PAGE_BUILD }));
   } catch {
     /* best-effort */
   }
+}
+/** ¿Esta página es la MISMA versión que intentó actualizar hace un momento? */
+function sameBuildAsLastAttempt(): boolean {
+  const m = readApplyMark();
+  return !!m && m.from === PAGE_BUILD;
 }
 function clearApplyMark(): void {
   try {
@@ -63,10 +71,9 @@ function clearApplyMark(): void {
 // ÚNICA vía de recarga (la del toque y la de workbox-window vía onNeedReload):
 // sin esto, controllerchange + el 'controlling' de workbox recargaban 2-3 veces.
 let reloading = false;
-function guardedReload(why: string, waitingScript?: string): void {
+function guardedReload(why: string): void {
   if (reloading) return;
   reloading = true;
-  if (waitingScript) writeApplyMark(waitingScript);
   diag('sw-apply-reload', why);
   window.location.reload();
 }
@@ -77,13 +84,15 @@ export function initSwUpdate(): void {
   try {
     registerSW({
       onNeedRefresh() {
-        const reg = swRegistration;
-        const mark = readApplyMark();
-        const waitingScript = reg?.waiting?.scriptURL ?? '';
-        if (mark && mark.script && mark.script === waitingScript && !applyFailed) {
-          // Recargamos para activar este mismo SW y sigue esperando: falló.
-          diag('sw-apply-failed', 'mismo-waiting-tras-recargar');
+        if (sameBuildAsLastAttempt()) {
+          // Recargamos para actualizar y seguimos en la misma versión con un
+          // SW esperando: la activación falló.
+          if (!applyFailed) diag('sw-apply-failed', 'misma-version-tras-recargar');
           applyFailed = true;
+        } else {
+          // Versión nueva distinta del intento fallido (o sin intento): se
+          // vuelve a ofrecer el toque normal.
+          applyFailed = false;
         }
         diag('sw-need-refresh');
         needRefresh = true;
@@ -97,13 +106,15 @@ export function initSwUpdate(): void {
       onRegisteredSW(swUrl, registration) {
         if (!registration) return;
         swRegistration = registration;
-        // Recarga exitosa (ya no hay SW esperando): se limpia la marca. Si el
-        // MISMO SW que intentamos activar sigue esperando, la activación falló
-        // (también se revisa en onNeedRefresh, que puede llegar antes o después).
+        // Marca de un intento: si la página ya es OTRA versión, salió bien y
+        // se borra. Si es la misma y hay SW esperando, falló (también se revisa
+        // en onNeedRefresh, que puede llegar antes o después que esto).
         const mark = readApplyMark();
-        if (!registration.waiting) clearApplyMark();
-        else if (mark && mark.script === registration.waiting.scriptURL && !applyFailed) {
-          diag('sw-apply-failed', 'mismo-waiting-tras-recargar');
+        if (mark && mark.from !== PAGE_BUILD) {
+          diag('sw-apply-ok', `${mark.from} → ${PAGE_BUILD}`);
+          clearApplyMark();
+        } else if (mark && registration.waiting && !applyFailed) {
+          diag('sw-apply-failed', 'misma-version-tras-recargar');
           applyFailed = true;
           notify();
         }
@@ -220,6 +231,7 @@ let inFlight: Promise<void> | null = null;
  */
 export function applyUpdate(): Promise<void> {
   if (inFlight) return inFlight;
+  applyFailed = false; // reintento: se limpia la falla anterior
   inFlight = doApply().catch((err) => {
     diag('sw-apply-failed', err instanceof Error ? err.message : String(err));
     applyFailed = true;
@@ -245,23 +257,30 @@ async function doApply(): Promise<void> {
     const ok = await waitForState(reg.installing, ['installed', 'activating', 'activated'], INSTALL_WAIT_MS);
     if (!ok && !reg.waiting) throw new Error('instalacion-no-termino');
   }
-  const waiting = reg.waiting;
+  let waiting = reg.waiting;
   if (!waiting) {
     // El nuevo ya está activo (se activó solo al cerrarse la app u otra
     // ventana lo activó) pero esta página corre con el anterior: recargar.
     const active = reg.active;
     if (active && navigator.serviceWorker.controller !== active) {
+      writeApplyMark();
       guardedReload('activo-sin-controlar');
       return;
     }
-    if (active && navigator.serviceWorker.controller === active) {
-      // Ya controla la versión activa: recargar carga su build.
-      guardedReload('ya-activo');
+    // Nada nuevo a la vista (el SW que avisó quedó redundante): se busca de
+    // nuevo en vez de recargar a ciegas a la misma versión.
+    await reg.update().catch(() => undefined);
+    if (reg.installing) await waitForState(reg.installing, ['installed', 'activating', 'activated'], INSTALL_WAIT_MS);
+    waiting = reg.waiting;
+    if (!waiting) {
+      diag('sw-apply-nada-nuevo');
+      needRefresh = false;
+      applying = false;
+      inFlight = null;
+      notify();
       return;
     }
-    throw new Error('sin-sw-nuevo');
   }
-  const script = waiting.scriptURL;
   const took = await new Promise<boolean>((resolve) => {
     const timer = window.setTimeout(() => resolve(false), ACTIVATE_WAIT_MS);
     const ok = () => {
@@ -272,8 +291,11 @@ async function doApply(): Promise<void> {
     waiting.addEventListener('statechange', () => {
       if (waiting.state === 'activated') ok();
     });
-    waiting.postMessage({ type: 'SKIP_WAITING' });
+    // Marca ANTES de activar: la recarga puede venir de workbox-window
+    // (onNeedReload) antes de que esta función retome.
+    writeApplyMark();
+    waiting!.postMessage({ type: 'SKIP_WAITING' });
   });
   if (!took) throw new Error('no-tomo-control');
-  guardedReload('controllerchange', script);
+  guardedReload('controllerchange');
 }
