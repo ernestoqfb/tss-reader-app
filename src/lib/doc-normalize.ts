@@ -41,9 +41,12 @@ interface ExactParse {
 // azar iguala a las siguientes ("Uno. Dos." + "Uno." + "Dos.") se respeta, y
 // las portadillas cortas ("Part 1" + "The Idea") sí se limpian.
 const MIN_TOP_LEN = 200; // chars sin espacios
+// Un duplicado de UN hijo en nivel superior (sin padre que verifique) solo se
+// quita si es el primero del capítulo: a media página puede ser un estribillo
+// o epígrafe repetido a propósito.
 const isContainer = (p: ExactParse, text: string, firstOfChapter: boolean): boolean =>
   (p.kids >= 2 && (firstOfChapter || text.length >= MIN_TOP_LEN)) ||
-  (p.kids === 1 && text.length >= MIN_DUP_LEN);
+  (p.kids === 1 && firstOfChapter && text.length >= MIN_DUP_LEN);
 
 /** ¿El párrafo m es exactamente sus siguientes párrafos concatenados? */
 function parseExact(sp: string[], m: number, depth = 0): ExactParse | null {

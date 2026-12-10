@@ -201,6 +201,8 @@ const BLOCK_TAGS = [
   'td', 'th', 'ul', 'ol', 'dl', 'table', 'tbody', 'thead', 'tr', 'nav', 'main',
 ];
 const BLOCK_SET = new Set(BLOCK_TAGS);
+// Bloques que SON un párrafo (no se parten por saltos de línea del fuente).
+const PARAGRAPH_TAGS = new Set(['p', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'li', 'dt', 'dd', 'td', 'th', 'figcaption', 'blockquote']);
 const BLOCK_SELECTOR = BLOCK_TAGS.join(',');
 
 /**
@@ -302,7 +304,12 @@ export function collectBlockTexts(root: any): string[] {
         walk(node);
       } else if (BLOCK_SET.has(tag)) {
         flush();
-        push(textWithBreaks(node), tag === 'pre' ? 'pre' : false); // <pre>: cada línea cuenta
+        // <pre>: cada línea cuenta. <p>, títulos, ítems: un solo párrafo. Un
+        // <div>/<section>… hoja con texto plano largo se parte como texto
+        // suelto (línea en blanco o fin de oración), igual que el respaldo
+        // por \n del extractor viejo cuando era el único bloque.
+        const mode = tag === 'pre' ? 'pre' : PARAGRAPH_TAGS.has(tag) ? false : 'loose';
+        push(textWithBreaks(node), mode);
       } else {
         run += textWithBreaks(node); // inline (span, em, a…) dentro del texto
       }
