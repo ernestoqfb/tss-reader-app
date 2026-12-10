@@ -102,18 +102,37 @@ function clearApplyMark(): void {
 // reiniciaría una navegación lenta en curso. Si a los 15 s la página sigue
 // visible y sin pagehide, la UI ofrece reintentar y ESE toque recarga directo.
 let reloading = false;
+let stallTimer = 0;
+let stallCheckWhenVisible = false;
+
+/** Revisa si la recarga pedida sigue sin ocurrir. Oculta → se revisa al volver
+ *  a ser visible (no se pierde). Descargándose (pagehide) → no hay nada que hacer. */
+function checkStall(): void {
+  stallTimer = 0;
+  if (unloading) return;
+  if (document.visibilityState !== 'visible') {
+    stallCheckWhenVisible = true;
+    return;
+  }
+  diag('sw-reload-lenta');
+  reloadStalled = true;
+  applying = false;
+  notify();
+}
+
+/** Vigilante de CADA recarga pedida (también la de reintento). */
+function armStallWatch(): void {
+  if (stallTimer) window.clearTimeout(stallTimer);
+  stallCheckWhenVisible = false;
+  stallTimer = window.setTimeout(checkStall, RELOAD_STALL_MS);
+}
+
 function guardedReload(why: string): void {
   if (reloading) return;
   reloading = true;
   diag('sw-apply-reload', why);
   window.location.reload();
-  window.setTimeout(() => {
-    if (unloading || document.visibilityState !== 'visible') return;
-    diag('sw-reload-lenta');
-    reloadStalled = true;
-    applying = false;
-    notify();
-  }, RELOAD_STALL_MS);
+  armStallWatch();
 }
 
 export function initSwUpdate(): void {
@@ -121,6 +140,16 @@ export function initSwUpdate(): void {
   registered = true;
   window.addEventListener('pagehide', () => {
     unloading = true;
+  });
+  // Restaurada desde bfcache: la página sigue viva, el vigilante vuelve a valer.
+  window.addEventListener('pageshow', () => {
+    unloading = false;
+  });
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible' && stallCheckWhenVisible) {
+      stallCheckWhenVisible = false;
+      checkStall();
+    }
   });
   try {
     navigator.serviceWorker?.addEventListener('controllerchange', () => {
@@ -293,6 +322,7 @@ export function applyUpdate(): Promise<void> {
     applying = true;
     notify();
     window.location.reload();
+    armStallWatch(); // si también se atasca, se vuelve a ofrecer reintentar
     return Promise.resolve();
   }
   if (inFlight) return inFlight;
