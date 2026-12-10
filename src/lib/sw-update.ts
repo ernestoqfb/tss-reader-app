@@ -12,25 +12,101 @@ type Listener = () => void;
 
 let needRefresh = false;
 let sessionExpired = false;
+let applying = false; // hay una actualización en curso (botón ocupado)
+let applyFailed = false; // no se pudo activar: la UI pide cerrar y reabrir
 const listeners = new Set<Listener>();
-let updateFn: ((reloadPage?: boolean) => Promise<void>) | null = null;
+let registered = false;
+// Registro del SW guardado al arrancar: getRegistration() puede quedarse
+// colgado en WebKit standalone y el toque volvería a "no hacer nada".
+let swRegistration: ServiceWorkerRegistration | null = null;
+
+const notify = () => listeners.forEach((l) => l());
 
 // Chequeo ACTIVO de updates (auditoría 2026-08-20): en modo 'prompt' sin esto,
 // el update check solo corría en el registro inicial — una PWA instalada podía
 // quedarse en una versión vieja indefinidamente sin mostrar nunca el toast.
 const SW_CHECK_INTERVAL_MS = 60 * 60 * 1000; // 1h
 
-export function initSwUpdate(): void {
-  if (updateFn) return; // idempotente
+// Marca de "intenté actualizar y recargué" (sobrevive a la recarga). Si tras
+// recargar el MISMO SW sigue esperando, la activación falló: en vez de volver a
+// ofrecer el toque (bucle), la UI pide cerrar y reabrir la app.
+const APPLY_MARK_KEY = 'folio-sw-apply';
+const APPLY_MARK_TTL_MS = 2 * 60 * 1000;
+const INSTALL_WAIT_MS = 30_000; // precache en 4G lento puede tardar
+const ACTIVATE_WAIT_MS = 10_000;
+
+function readApplyMark(): { at: number; script: string } | null {
   try {
-    updateFn = registerSW({
+    const raw = sessionStorage.getItem(APPLY_MARK_KEY);
+    if (!raw) return null;
+    const m = JSON.parse(raw) as { at: number; script: string };
+    return Date.now() - m.at < APPLY_MARK_TTL_MS ? m : null;
+  } catch {
+    return null;
+  }
+}
+function writeApplyMark(script: string): void {
+  try {
+    sessionStorage.setItem(APPLY_MARK_KEY, JSON.stringify({ at: Date.now(), script }));
+  } catch {
+    /* best-effort */
+  }
+}
+function clearApplyMark(): void {
+  try {
+    sessionStorage.removeItem(APPLY_MARK_KEY);
+  } catch {
+    /* best-effort */
+  }
+}
+
+// ÚNICA vía de recarga (la del toque y la de workbox-window vía onNeedReload):
+// sin esto, controllerchange + el 'controlling' de workbox recargaban 2-3 veces.
+let reloading = false;
+function guardedReload(why: string, waitingScript?: string): void {
+  if (reloading) return;
+  reloading = true;
+  if (waitingScript) writeApplyMark(waitingScript);
+  diag('sw-apply-reload', why);
+  window.location.reload();
+}
+
+export function initSwUpdate(): void {
+  if (registered) return; // idempotente
+  registered = true;
+  try {
+    registerSW({
       onNeedRefresh() {
+        const reg = swRegistration;
+        const mark = readApplyMark();
+        const waitingScript = reg?.waiting?.scriptURL ?? '';
+        if (mark && mark.script && mark.script === waitingScript && !applyFailed) {
+          // Recargamos para activar este mismo SW y sigue esperando: falló.
+          diag('sw-apply-failed', 'mismo-waiting-tras-recargar');
+          applyFailed = true;
+        }
         diag('sw-need-refresh');
         needRefresh = true;
-        listeners.forEach((l) => l());
+        notify();
+      },
+      // workbox-window recarga solo en 'controlling' si no hay onNeedReload:
+      // se canaliza a la misma recarga con guard (una sola recarga).
+      onNeedReload() {
+        guardedReload('workbox-controlling');
       },
       onRegisteredSW(swUrl, registration) {
         if (!registration) return;
+        swRegistration = registration;
+        // Recarga exitosa (ya no hay SW esperando): se limpia la marca. Si el
+        // MISMO SW que intentamos activar sigue esperando, la activación falló
+        // (también se revisa en onNeedRefresh, que puede llegar antes o después).
+        const mark = readApplyMark();
+        if (!registration.waiting) clearApplyMark();
+        else if (mark && mark.script === registration.waiting.scriptURL && !applyFailed) {
+          diag('sw-apply-failed', 'mismo-waiting-tras-recargar');
+          applyFailed = true;
+          notify();
+        }
         const check = async () => {
           if (!navigator.onLine) return;
           // Fetch explícito ANTES de registration.update(): update() no expone
@@ -48,7 +124,7 @@ export function initSwUpdate(): void {
           if (resp.status === 200) {
             if (sessionExpired) {
               sessionExpired = false; // la sesión volvió: retira el aviso
-              listeners.forEach((l) => l());
+              notify();
             }
             await registration.update().catch(() => {
               /* update check fallido: reintenta el próximo ciclo */
@@ -56,7 +132,7 @@ export function initSwUpdate(): void {
           } else if (resp.type === 'opaqueredirect' || (resp.status >= 300 && resp.status < 400)) {
             if (!sessionExpired) {
               sessionExpired = true;
-              listeners.forEach((l) => l());
+              notify();
             }
           }
         };
@@ -85,6 +161,16 @@ export function hasUpdate(): boolean {
   return needRefresh;
 }
 
+/** Hay una actualización aplicándose (el botón debe verse ocupado). */
+export function isApplyingUpdate(): boolean {
+  return applying;
+}
+
+/** La activación falló (o falló en el intento anterior a esta recarga). */
+export function updateFailed(): boolean {
+  return applyFailed;
+}
+
 /** La sesión de Cloudflare Access expiró (el chequeo de sw.js recibe 302 al
  *  login): la PWA no puede ni actualizar ni hablar con la API hasta re-entrar.
  *  La UI debe ofrecer recargar — la navegación pasa por el login de Access. */
@@ -92,15 +178,27 @@ export function sessionNeedsLogin(): boolean {
   return sessionExpired;
 }
 
-/** ¿Hay un actualizador real disponible? Sin service workers el botón
+/** ¿Hay un actualizador real disponible? Sin SW registrado el botón
  *  "actualizar" sería un botón muerto (B9) y la UI debe dar feedback. */
 export function canApplyUpdate(): boolean {
-  return typeof navigator !== 'undefined' && 'serviceWorker' in navigator;
+  return swRegistration !== null;
 }
 
-/** Red de seguridad: si el SW nuevo no toma el control en este tiempo, se
- *  recarga igual (la recarga ya trae lo que el SW nuevo tenga activo). */
-const APPLY_RELOAD_FALLBACK_MS = 4000;
+/** Espera a que un SW llegue a uno de `states` (o a `ms`). Devuelve si llegó. */
+function waitForState(sw: ServiceWorker, states: ServiceWorkerState[], ms: number): Promise<boolean> {
+  if (states.includes(sw.state)) return Promise.resolve(true);
+  return new Promise((resolve) => {
+    const timer = window.setTimeout(() => resolve(states.includes(sw.state)), ms);
+    sw.addEventListener('statechange', () => {
+      if (states.includes(sw.state) || sw.state === 'redundant') {
+        window.clearTimeout(timer);
+        resolve(states.includes(sw.state));
+      }
+    });
+  });
+}
+
+let inFlight: Promise<void> | null = null;
 
 /**
  * Activa el SW nuevo y recarga la página con la versión fresca.
@@ -108,53 +206,74 @@ const APPLY_RELOAD_FALLBACK_MS = 4000;
  * Bug de campo (dic-2026, Safari Mac y Android): el toque "no hacía nada". El
  * camino anterior (updateSW de vite-plugin-pwa) solo mandaba SKIP_WAITING y
  * dependía de que workbox-window emitiera `controlling` para recargar; si el
- * SW nuevo ya no estaba "waiting" (se activó solo al cerrarse la app, u otra
- * ventana lo activó) o ese evento no llegaba, no pasaba nada y tampoco había
- * error que mostrar. Ahora se maneja directo con la API del navegador:
- *  - hay SW esperando → SKIP_WAITING y recarga al tomar el control (o al
- *    quedar `activated`), con recarga de respaldo a los 4 s;
- *  - no hay SW esperando → recargar basta (el nuevo ya está activo).
- *
- * Nota de posición (B9): la recarga preserva la posición a granularidad de
- * PÁRRAFO (y chunk, vía la biblioteca persistida).
+ * SW nuevo ya no estaba "waiting" o ese evento no llegaba, no pasaba nada y
+ * tampoco había error que mostrar. Ahora:
+ *  - una sola actualización en curso (toques repetidos reciben la misma);
+ *  - SW instalándose → espera a 'installed' (≤ 30 s);
+ *  - SW esperando → SKIP_WAITING y recarga SOLO cuando el nuevo tomó el
+ *    control (controllerchange) o quedó 'activated' (≤ 10 s); si no, falla
+ *    con feedback — nunca una recarga a ciegas que vuelva a la versión vieja;
+ *  - sin SW esperando pero con uno activo distinto del que controla la página
+ *    → recargar trae la versión nueva;
+ *  - cualquier otro caso → falla con feedback ("cierra y reabre la app").
+ * Toda falla rechaza la promesa para que la UI lo muestre (B9).
  */
-export async function applyUpdate(): Promise<void> {
-  if (!canApplyUpdate()) throw new Error('No hay service worker disponible');
-  const reg = await navigator.serviceWorker.getRegistration();
-  let waiting = reg?.waiting ?? null;
-  // Todavía instalándose: esperar a que quede 'installed' (≤ 4 s) antes de
-  // activarlo; recargar a medias dejaría el SW viejo y el aviso volvería.
-  if (!waiting && reg?.installing) {
-    const inst = reg.installing;
-    await new Promise<void>((resolve) => {
-      const done = () => resolve();
-      inst.addEventListener('statechange', () => {
-        if (inst.state === 'installed' || inst.state === 'activated' || inst.state === 'redundant') done();
-      });
-      window.setTimeout(done, APPLY_RELOAD_FALLBACK_MS);
-    });
-    waiting = reg.waiting ?? null;
-  }
+export function applyUpdate(): Promise<void> {
+  if (inFlight) return inFlight;
+  inFlight = doApply().catch((err) => {
+    diag('sw-apply-failed', err instanceof Error ? err.message : String(err));
+    applyFailed = true;
+    applying = false;
+    inFlight = null;
+    notify();
+    throw err;
+  });
+  applying = true;
+  notify();
+  return inFlight;
+}
+
+async function doApply(): Promise<void> {
+  const reg = swRegistration;
+  if (!reg) throw new Error('sin-registro');
   diag('sw-apply', {
-    waiting: !!waiting,
-    installing: !!reg?.installing,
+    waiting: !!reg.waiting,
+    installing: !!reg.installing,
     controller: !!navigator.serviceWorker.controller,
   });
-  let reloading = false;
-  const reload = (why: string) => {
-    if (reloading) return;
-    reloading = true;
-    diag('sw-apply-reload', why);
-    window.location.reload();
-  };
-  if (!waiting) {
-    reload('sin-waiting');
-    return;
+  if (!reg.waiting && reg.installing) {
+    const ok = await waitForState(reg.installing, ['installed', 'activating', 'activated'], INSTALL_WAIT_MS);
+    if (!ok && !reg.waiting) throw new Error('instalacion-no-termino');
   }
-  navigator.serviceWorker.addEventListener('controllerchange', () => reload('controllerchange'), { once: true });
-  waiting.addEventListener('statechange', () => {
-    if (waiting.state === 'activated') reload('activated');
+  const waiting = reg.waiting;
+  if (!waiting) {
+    // El nuevo ya está activo (se activó solo al cerrarse la app u otra
+    // ventana lo activó) pero esta página corre con el anterior: recargar.
+    const active = reg.active;
+    if (active && navigator.serviceWorker.controller !== active) {
+      guardedReload('activo-sin-controlar');
+      return;
+    }
+    if (active && navigator.serviceWorker.controller === active) {
+      // Ya controla la versión activa: recargar carga su build.
+      guardedReload('ya-activo');
+      return;
+    }
+    throw new Error('sin-sw-nuevo');
+  }
+  const script = waiting.scriptURL;
+  const took = await new Promise<boolean>((resolve) => {
+    const timer = window.setTimeout(() => resolve(false), ACTIVATE_WAIT_MS);
+    const ok = () => {
+      window.clearTimeout(timer);
+      resolve(true);
+    };
+    navigator.serviceWorker.addEventListener('controllerchange', ok, { once: true });
+    waiting.addEventListener('statechange', () => {
+      if (waiting.state === 'activated') ok();
+    });
+    waiting.postMessage({ type: 'SKIP_WAITING' });
   });
-  waiting.postMessage({ type: 'SKIP_WAITING' });
-  window.setTimeout(() => reload('timeout'), APPLY_RELOAD_FALLBACK_MS);
+  if (!took) throw new Error('no-tomo-control');
+  guardedReload('controllerchange', script);
 }
