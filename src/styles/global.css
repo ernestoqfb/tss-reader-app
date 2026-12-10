@@ -187,6 +187,21 @@ a {
   color: var(--accent);
 }
 
+/* Franja de barra de estado (ver index.html). WebKit hace un hit-test 4px
+   bajo el borde superior: >10px de alto para que lea el color del CSS. */
+.status-strip {
+  position: fixed;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 11px;
+  z-index: 2147483647;
+  pointer-events: none;
+  background-color: var(--bg);
+  -webkit-background-clip: text;
+  background-clip: text;
+}
+
 /* ── Layout raíz ──────────────────────────────────────────────────────────── */
 .app {
   /* Anclado al viewport: el scroll vive DENTRO de cada vista (app-main para

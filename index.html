@@ -25,6 +25,11 @@
     <title>Folio — audiolector</title>
   </head>
   <body>
+    <!-- iOS 26+: franja fija en el HTML (no depende de que React monte) para
+         que WebKit encuentre en el borde superior una caja fixed de ancho
+         completo con color declarado y no pinte su desenfoque. No pinta nada
+         (background-clip:text) ni recibe toques. Estilos en global.css. -->
+    <div class="status-strip" aria-hidden="true"></div>
     <div id="root"></div>
     <script type="module" src="/src/main.tsx"></script>
   </body>
