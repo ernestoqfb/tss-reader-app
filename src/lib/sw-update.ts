@@ -34,7 +34,7 @@ const SW_CHECK_INTERVAL_MS = 60 * 60 * 1000; // 1h
 // Si la versión cambió, salió bien y la marca se borra.
 const APPLY_MARK_KEY = 'folio-sw-apply';
 const APPLY_MARK_TTL_MS = 2 * 60 * 1000;
-const PAGE_BUILD = `${__APP_COMMIT__}@${__APP_BUILDTIME__}`;
+const PAGE_BUILD = `${__APP_COMMIT__}@${__APP_BUILD_ID__}`;
 const INSTALL_WAIT_MS = 30_000; // precache en 4G lento puede tardar
 const ACTIVATE_WAIT_MS = 10_000;
 

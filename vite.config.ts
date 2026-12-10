@@ -17,6 +17,10 @@ export default defineConfig({
   define: {
     __APP_COMMIT__: JSON.stringify(gitCommit()),
     __APP_BUILDTIME__: JSON.stringify(new Date().toISOString().slice(0, 16) + 'Z'),
+    // Id único por build (dos builds del mismo commit en el mismo minuto
+    // comparten commit y buildtime): lo usa sw-update para saber si una
+    // recarga cambió de versión.
+    __APP_BUILD_ID__: JSON.stringify(Date.now().toString(36)),
   },
   // A7 — dev same-origin: el frontend habla SIEMPRE con `/api/*` (igual que en
   // producción, donde la Pages Function sirve ese prefijo). En dev, este proxy
