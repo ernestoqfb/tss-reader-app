@@ -149,144 +149,171 @@ export function needsNormalization(doc: ExtractedDoc): boolean {
   return doc.sourceType === 'epub' && !doc.extractorVersion;
 }
 
-/** Tramo de un contenedor en el doc limpio: un hijo, o un hueco rescatado. */
-type Segment =
-  | { kind: 'child'; j: number; pos: number; len: number }
-  | { kind: 'gap'; pos: number; len: number; newIndex: number };
+/** Tramo del texto de un contenedor de nivel superior ya convertido en párrafo limpio. */
+interface Tile {
+  pos: number; // offset (sin espacios) dentro del texto del contenedor
+  len: number;
+  newIndex: number; // índice del párrafo limpio
+}
 
+// ── Reconstrucción por RECORRIDO del contenedor de nivel superior ───────────
+// Para cada contenedor que no está dentro de otro, el tramo del capítulo que
+// cubre (él, sus contenedores interiores y todas las hojas) se rearma
+// recorriendo SU texto de inicio a fin: cada hoja se reconoce en su posición y
+// todo texto entre hojas (listas, h4+, frases que el extractor viejo no sacó)
+// se vuelve un párrafo propio. Así el orden es siempre el del documento y cada
+// texto sale UNA sola vez, sin reglas de "insertar antes/después" que en
+// anidados se desordenaban. Los contenedores interiores no se emiten: su texto
+// ya está en el del exterior.
 export function normalizeDoc(doc: ExtractedDoc): NormalizedDoc {
   const detected = needsNormalization(doc)
     ? doc.chapters.map((ch) => detectContainers(ch.paragraphs))
     : doc.chapters.map(() => new Map<number, ChildSpan[]>());
   const changed = detected.some((d) => d.size > 0);
 
-  // Por capítulo: párrafos limpios, índice nuevo de cada original y los tramos
-  // de cada contenedor. El texto que SOLO estaba en el contenedor (listas,
-  // h4+, que el extractor viejo no sacaba como párrafo) se rescata como
-  // párrafo propio en su lugar: quitar el contenedor no debe silenciar nada.
   const newIndex: number[][] = [];
-  const segmentsByChapter: Map<number, Segment[]>[] = [];
+  // Por capítulo: contenedor → { contenedor de nivel superior, offset de su texto en el superior }.
+  const placeByChapter: Map<number, { top: number; base: number }>[] = [];
+  const tilesByChapter: Map<number, Tile[]>[] = [];
+
   const chapters: Chapter[] = doc.chapters.map((ch, c) => {
     const containers = detected[c];
-    const out: Paragraph[] = [];
-    const idx = new Array<number>(ch.paragraphs.length);
-    const segs = new Map<number, Segment[]>();
-    segmentsByChapter.push(segs);
+    const n = ch.paragraphs.length;
+    const idx = new Array<number>(n);
+    const place = new Map<number, { top: number; base: number }>();
+    const tilesMap = new Map<number, Tile[]>();
+    placeByChapter.push(place);
+    tilesByChapter.push(tilesMap);
     if (containers.size === 0) {
-      for (let i = 0; i < ch.paragraphs.length; i++) idx[i] = i;
+      for (let i = 0; i < n; i++) idx[i] = i;
       newIndex.push(idx);
       return ch;
     }
-    // Huecos a insertar ANTES de un párrafo original (o DESPUÉS de una hoja).
-    type Gap = { text: string; owner: number; pos: number; len: number };
-    const before = new Map<number, Gap[]>();
-    const after = new Map<number, Gap[]>();
-    // Párrafos conservados que NO son hijos pero cuyo texto cae dentro de un
-    // hueco (p. ej. una frase corta tras una lista, que la detección dejó como
-    // miss): parten el hueco y se registran como tramos para la reubicación.
-    const extraKids = new Map<number, ChildSpan[]>();
-    const strippedPars = ch.paragraphs.map((p) => strip(p.text));
-    const lastLeafOf = (j: number): number => {
-      let x = j;
-      for (let guard = 0; containers.has(x) && guard < 16; guard++) {
-        const inner = containers.get(x)!;
-        x = inner[inner.length - 1].j;
-      }
-      return x;
+    const sp = ch.paragraphs.map((p) => strip(p.text));
+    const nextNonEmpty = (m: number): number | undefined => {
+      for (let x = m + 1; x < n; x++) if (sp[x]) return x;
+      return undefined;
     };
-    for (const [i, kids] of containers) {
-      const text = ch.paragraphs[i].text;
-      const sI = strippedPars[i];
-      const total = sI.length;
-      const extras: ChildSpan[] = [];
-      extraKids.set(i, extras);
-      const add = (map: Map<number, Gap[]>, key: number, a: number, b: number) => {
+    // ¿El párrafo m ENVUELVE al siguiente? (contenedor interior, aunque no
+    // llegue al umbral de cobertura por traer listas propias).
+    const wrapsNext = (m: number): boolean => {
+      const nx = nextNonEmpty(m);
+      return nx != null && sp[m].length > sp[nx].length && sp[m].includes(sp[nx]);
+    };
+    const out: Paragraph[] = [];
+    let i = 0;
+    while (i < n) {
+      if (!containers.has(i)) {
+        idx[i] = out.length;
+        out.push(ch.paragraphs[i]);
+        i++;
+        continue;
+      }
+      const top = i;
+      const s = sp[top];
+      const total = s.length;
+      const text = ch.paragraphs[top].text;
+      const tiles: Tile[] = [];
+      tilesMap.set(top, tiles);
+      place.set(top, { top, base: 0 });
+      const innerEnds: number[] = []; // fin (offset) de cada contenedor interior
+
+      const emitGap = (a: number, b: number) => {
         if (b - a < MIN_GAP_TEXT) return;
         const gapText = sliceByStripped(text, a, b);
         if (strip(gapText).length < MIN_GAP_TEXT) return;
-        const list = map.get(key) ?? [];
-        list.push({ text: gapText, owner: i, pos: a, len: b - a });
-        map.set(key, list);
+        tiles.push({ pos: a, len: b - a, newIndex: out.length });
+        out.push({ id: `${ch.id}-gap-${top}-${a}`, text: gapText, chapterId: ch.id });
       };
-      // Hueco [a, b) que precede al índice `keyEnd`; los párrafos sueltos entre
-      // jFrom y keyEnd con texto DENTRO del hueco lo parten (sin duplicarlos).
-      const addSplit = (keyEnd: number, a: number, b: number, jFrom: number) => {
-        let cur = a;
-        for (let m = jFrom; m < keyEnd; m++) {
-          if (containers.has(m)) continue;
-          const t = strippedPars[m];
-          if (!t) continue;
-          const at = sI.indexOf(t, cur);
-          if (at < 0 || at + t.length > b) continue;
-          add(before, m, cur, at);
-          extras.push({ j: m, pos: at, len: t.length });
-          cur = at + t.length;
-        }
-        add(before, keyEnd, cur, b);
-      };
-      let cursor = 0;
-      let prevLeaf = i;
-      for (const k of kids) {
-        addSplit(k.j, cursor, k.pos, prevLeaf + 1);
-        cursor = Math.max(cursor, k.pos + k.len);
-        prevLeaf = lastLeafOf(k.j);
-      }
-      // Hueco final: tras la ÚLTIMA HOJA (en anidados, la del hijo interior),
-      // partido también por párrafos sueltos que le sigan y caigan dentro.
-      let anchor = prevLeaf;
-      let cur = cursor;
-      for (let m = prevLeaf + 1; m < ch.paragraphs.length && m <= prevLeaf + 50; m++) {
-        if (containers.has(m)) break;
-        const t = strippedPars[m];
-        if (!t) continue;
-        const at = sI.indexOf(t, cur);
-        if (at < 0 || at + t.length > total) break;
-        add(before, m, cur, at);
-        extras.push({ j: m, pos: at, len: t.length });
-        cur = at + t.length;
-        anchor = m;
-      }
-      add(after, anchor, cur, total);
-    }
-    // Orden de documento cuando varios contenedores dejan hueco en el MISMO
-    // punto: antes de un párrafo, primero el del exterior (índice menor); tras
-    // una hoja, primero el del interior (su texto termina antes que el del
-    // exterior que lo envuelve).
-    for (const list of before.values()) list.sort((x, y) => x.owner - y.owner);
-    for (const list of after.values()) list.sort((x, y) => y.owner - x.owner);
-    const gapIndex = new Map<string, number>(); // `${owner}:${pos}` → índice nuevo
-    const emitGaps = (list?: Array<{ text: string; owner: number; pos: number; len: number }>) => {
-      for (const g of list ?? []) {
-        gapIndex.set(`${g.owner}:${g.pos}`, out.length);
-        out.push({ id: `${ch.id}-gap-${g.owner}-${g.pos}`, text: g.text, chapterId: ch.id });
-      }
-    };
-    for (let i = 0; i < ch.paragraphs.length; i++) {
-      emitGaps(before.get(i));
-      idx[i] = out.length;
-      if (!containers.has(i)) out.push(ch.paragraphs[i]);
-      emitGaps(after.get(i));
-    }
-    // Tramos ordenados de cada contenedor (hijos + huecos rescatados).
-    for (const [i, kids] of containers) {
-      const list: Segment[] = [...kids, ...(extraKids.get(i) ?? [])].map((k) => ({ kind: 'child' as const, ...k }));
-      for (const m of [before, after]) {
-        for (const gs of m.values()) {
-          for (const g of gs) {
-            if (g.owner !== i) continue;
-            const ni = gapIndex.get(`${g.owner}:${g.pos}`);
-            if (ni != null) list.push({ kind: 'gap', pos: g.pos, len: g.len, newIndex: ni });
+      // Hueco [a, b), partido en el fin de cada contenedor interior: la cola de
+      // un interior y la del exterior son párrafos distintos (y en orden).
+      const pushGap = (a: number, b: number) => {
+        let from = a;
+        for (const e of [...innerEnds].sort((x, y) => x - y)) {
+          if (e > from && e < b) {
+            emitGap(from, e);
+            from = e;
           }
         }
+        emitGap(from, b);
+      };
+      const tileAt = (pos: number): number => {
+        let best = tiles.length ? tiles[0].newIndex : out.length;
+        for (const t of tiles) {
+          if (t.pos <= pos) best = t.newIndex;
+          else break;
+        }
+        return best;
+      };
+      const dups: Array<{ m: number; at: number }> = [];
+
+      // Recorrido: cada párrafo que sigue se ubica en el texto del contenedor.
+      let cur = 0;
+      let m = top + 1;
+      while (m < n) {
+        const t = sp[m];
+        if (!t) {
+          idx[m] = out.length;
+          m++;
+          continue;
+        }
+        const at = s.indexOf(t, cur);
+        if (at >= 0 && wrapsNext(m)) {
+          // Contenedor interior: no se emite (su texto sale por sus hojas y
+          // sus huecos); solo se registra dónde está y dónde termina.
+          place.set(m, { top, base: at });
+          innerEnds.push(at + t.length);
+          m++;
+          continue;
+        }
+        let limit = total;
+        if (t.length < SHORT_LEN) {
+          // Corto = ambiguo: solo vale antes de la siguiente hoja larga que sí
+          // esté en el contenedor. Si la siguiente larga ya está FUERA, el
+          // corto cierra la región: una frase con letras se toma como hoja del
+          // contenedor (el extractor viejo sacaba cada <p> de adentro), pero un
+          // separador sin letras ("***") se deja afuera, en su lugar.
+          for (let r = m + 1; r < n && r < m + 20; r++) {
+            const tr = sp[r];
+            if (tr.length >= SHORT_LEN) {
+              const p2 = s.indexOf(tr, cur);
+              if (p2 >= 0) limit = p2;
+              else if (!/[\p{L}\p{N}]/u.test(t)) limit = -1;
+              break;
+            }
+          }
+        }
+        if (at >= 0 && at + t.length <= limit) {
+          pushGap(cur, at);
+          idx[m] = out.length;
+          tiles.push({ pos: at, len: t.length, newIndex: out.length });
+          out.push(ch.paragraphs[m]);
+          cur = at + t.length;
+          m++;
+          continue;
+        }
+        const earlier = s.indexOf(t);
+        if (earlier >= 0 && earlier < cur) {
+          // Duplicado (el <div> de un solo <p>): su texto ya salió en un tramo.
+          dups.push({ m, at: earlier });
+          m++;
+          continue;
+        }
+        break; // su texto ya no está en el contenedor: termina la región
       }
-      list.sort((a, b) => a.pos - b.pos);
-      segs.set(i, list);
+      pushGap(cur, total);
+      for (const d of dups) idx[d.m] = tileAt(d.at);
+      idx[top] = tileAt(0);
+      for (const [x, pl] of place) {
+        if (pl.top === top && x !== top) idx[x] = tileAt(pl.base);
+      }
+      i = m;
     }
     newIndex.push(idx);
     return {
       ...ch,
       paragraphs: out,
-      totalCharacters: out.reduce((n, p) => n + p.text.length, 0),
+      totalCharacters: out.reduce((acc, p) => acc + p.text.length, 0),
     };
   });
 
@@ -295,7 +322,7 @@ export function normalizeDoc(doc: ExtractedDoc): NormalizedDoc {
     : {
         ...doc,
         chapters,
-        totalCharacters: chapters.reduce((n, ch) => n + ch.totalCharacters, 0),
+        totalCharacters: chapters.reduce((acc, ch) => acc + ch.totalCharacters, 0),
       };
 
   const clampPar = (c: number, i: number): number => {
@@ -309,35 +336,27 @@ export function normalizeDoc(doc: ExtractedDoc): NormalizedDoc {
     return clampPar(c, map[Math.max(0, Math.min(old, map.length - 1))] ?? old);
   };
 
-  /** Offset (sin espacios) dentro del contenedor `i` → párrafo limpio + offset en él. */
-  const locateInContainer = (c: number, i: number, at: number, depth = 0): { paragraph: number; at: number } => {
-    const segs = segmentsByChapter[c]?.get(i) ?? [];
-    let best: Segment | undefined;
-    for (const sg of segs) {
-      if (sg.pos <= at) best = sg;
-      else break;
-    }
-    if (!best) return { paragraph: newParagraphIndex(c, i), at: 0 };
-    const within = Math.max(0, Math.min(at - best.pos, best.len - 1));
-    if (best.kind === 'gap') return { paragraph: clampPar(c, best.newIndex), at: within };
-    // Hijo que a su vez es contenedor (anidado): bajar un nivel.
-    if (segmentsByChapter[c]?.has(best.j) && depth < 8) return locateInContainer(c, best.j, within, depth + 1);
-    return { paragraph: newParagraphIndex(c, best.j), at: within };
-  };
-
   const remapPosition = (c: number, par: number, chunk = 0) => {
     const original = doc.chapters[c]?.paragraphs;
-    if (!original || !segmentsByChapter[c]?.has(par)) {
+    const pl = placeByChapter[c]?.get(par);
+    if (!original || !pl) {
       return { paragraph: newParagraphIndex(c, par), chunk };
     }
-    // Estaba DENTRO del contenedor: el chunk se vuelve un offset de caracteres
-    // (sin espacios) y se ubica por la posición EXACTA de cada hijo/hueco.
+    // Estaba DENTRO de un contenedor: chunk → offset (sin espacios) en su
+    // texto → offset en el texto del superior → tramo limpio que lo contiene.
     const pieces = chunkTexts(original[par].text);
     const k = Math.max(0, Math.min(chunk, pieces.length));
-    const at = strip(pieces.slice(0, k).join('')).length;
-    const loc = locateInContainer(c, par, at);
-    const target = chapters[c]?.paragraphs[loc.paragraph];
-    return { paragraph: loc.paragraph, chunk: target ? chunkAt(target.text, loc.at) : 0 };
+    const at = pl.base + strip(pieces.slice(0, k).join('')).length;
+    const tiles = tilesByChapter[c]?.get(pl.top) ?? [];
+    let best: Tile | undefined;
+    for (const t of tiles) {
+      if (t.pos <= at) best = t;
+      else break;
+    }
+    if (!best) return { paragraph: newParagraphIndex(c, par), chunk: 0 };
+    const within = Math.max(0, Math.min(at - best.pos, best.len - 1));
+    const target = chapters[c]?.paragraphs[best.newIndex];
+    return { paragraph: clampPar(c, best.newIndex), chunk: target ? chunkAt(target.text, within) : 0 };
   };
 
   return { doc: cleanDoc, changed, newParagraphIndex, remapPosition };
