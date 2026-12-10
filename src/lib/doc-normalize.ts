@@ -44,9 +44,12 @@ const MIN_TOP_LEN = 200; // chars sin espacios
 // Un duplicado de UN hijo en nivel superior (sin padre que verifique) solo se
 // quita si es el primero del capítulo: a media página puede ser un estribillo
 // o epígrafe repetido a propósito.
+// Se cuentan las HOJAS que cubre (no los hijos directos): un <div> cuyo único
+// hijo es otro <div> con varios <p> es un envoltorio de capítulo, no un
+// duplicado de un párrafo.
 const isContainer = (p: ExactParse, text: string, firstOfChapter: boolean): boolean =>
-  (p.kids >= 2 && (firstOfChapter || text.length >= MIN_TOP_LEN)) ||
-  (p.kids === 1 && firstOfChapter && text.length >= MIN_DUP_LEN);
+  (p.leaves.size >= 2 && (firstOfChapter || text.length >= MIN_TOP_LEN)) ||
+  (p.leaves.size === 1 && firstOfChapter && text.length >= MIN_DUP_LEN);
 
 /** ¿El párrafo m es exactamente sus siguientes párrafos concatenados? */
 function parseExact(sp: string[], m: number, depth = 0): ExactParse | null {
