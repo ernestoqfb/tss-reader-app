@@ -19,6 +19,7 @@ let registered = false;
 // Registro del SW guardado al arrancar: getRegistration() puede quedarse
 // colgado en WebKit standalone y el toque volvería a "no hacer nada".
 let swRegistration: ServiceWorkerRegistration | null = null;
+let swScriptUrl: string | null = null;
 
 const notify = () => listeners.forEach((l) => l());
 
@@ -106,6 +107,7 @@ export function initSwUpdate(): void {
       onRegisteredSW(swUrl, registration) {
         if (!registration) return;
         swRegistration = registration;
+        swScriptUrl = swUrl;
         // Marca de un intento: si la página ya es OTRA versión, salió bien y
         // se borra. Si es la misma y hay SW esperando, falló (también se revisa
         // en onNeedRefresh, que puede llegar antes o después que esto).
@@ -270,9 +272,31 @@ async function doApply(): Promise<void> {
       return;
     }
     // Nada nuevo a la vista (el SW que avisó quedó redundante): se busca de
-    // nuevo en vez de recargar a ciegas a la misma versión.
-    await reg.update().catch(() => undefined);
-    if (reg.installing) await waitForState(reg.installing, ['installed', 'activating', 'activated'], INSTALL_WAIT_MS);
+    // nuevo en vez de recargar a ciegas a la misma versión. Un fallo de esa
+    // búsqueda NO se traga: detrás de Access una sesión vencida devuelve 302
+    // (→ aviso de sesión expirada) y sin red no se puede saber nada (→ falla).
+    if (swScriptUrl) {
+      let resp: Response | null = null;
+      try {
+        resp = await fetch(swScriptUrl, { cache: 'no-store', redirect: 'manual' });
+      } catch {
+        throw new Error('sin-red');
+      }
+      if (resp.type === 'opaqueredirect' || (resp.status >= 300 && resp.status < 400)) {
+        sessionExpired = true;
+        notify();
+        throw new Error('sesion-expirada');
+      }
+    }
+    try {
+      await reg.update();
+    } catch {
+      throw new Error('update-fallo');
+    }
+    if (reg.installing) {
+      const ok = await waitForState(reg.installing, ['installed', 'activating', 'activated'], INSTALL_WAIT_MS);
+      if (!ok && !reg.waiting) throw new Error('instalacion-no-termino');
+    }
     waiting = reg.waiting;
     if (!waiting) {
       diag('sw-apply-nada-nuevo');

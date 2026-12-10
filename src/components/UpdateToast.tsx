@@ -37,7 +37,9 @@ export function UpdateToast() {
   // re-entrar no llegan ni updates ni API. Recargar navega → Access intercepta
   // → login → de vuelta con sesión fresca. El aviso de versión nueva tiene
   // prioridad si ambos aplican (aplicar el update también recarga).
-  if ((!show || dismissed) && expired && !expiredDismissed) {
+  // Sesión vencida gana también sobre un aviso de versión que falló: sin
+  // re-entrar a Access no hay forma de actualizar.
+  if ((!show || dismissed || failed) && expired && !expiredDismissed) {
     return (
       <div className="update-toast" role="status">
         <button
