@@ -38,6 +38,26 @@ const APPLY_MARK_TTL_MS = 2 * 60 * 1000;
 const PAGE_BUILD = `${__APP_COMMIT__}@${__APP_BUILD_ID__}`;
 const INSTALL_WAIT_MS = 30_000; // precache en 4G lento puede tardar
 const ACTIVATE_WAIT_MS = 10_000;
+const NETWORK_WAIT_MS = 10_000; // fetch de sw.js / registration.update()
+const RELOAD_WATCHDOG_MS = 8_000; // si tras pedir recargar la página sigue viva
+
+/** Promesa con tope de tiempo: en WebKit standalone y redes inestables
+ *  fetch()/update() pueden no resolver nunca — el botón quedaría ocupado. */
+function withTimeout<T>(p: Promise<T>, ms: number, why: string): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const t = window.setTimeout(() => reject(new Error(why)), ms);
+    p.then(
+      (v) => {
+        window.clearTimeout(t);
+        resolve(v);
+      },
+      (e) => {
+        window.clearTimeout(t);
+        reject(e);
+      },
+    );
+  });
+}
 
 function readApplyMark(): { at: number; from: string } | null {
   try {
@@ -77,6 +97,16 @@ function guardedReload(why: string): void {
   reloading = true;
   diag('sw-apply-reload', why);
   window.location.reload();
+  // Vigilante: si la recarga no ocurre (el navegador la ignoró), no dejar el
+  // botón ocupado para siempre — se ofrece reintentar.
+  window.setTimeout(() => {
+    diag('sw-apply-failed', 'recarga-no-ocurrio');
+    reloading = false;
+    applying = false;
+    inFlight = null;
+    applyFailed = true;
+    notify();
+  }, RELOAD_WATCHDOG_MS);
 }
 
 export function initSwUpdate(): void {
@@ -278,7 +308,11 @@ async function doApply(): Promise<void> {
     if (swScriptUrl) {
       let resp: Response | null = null;
       try {
-        resp = await fetch(swScriptUrl, { cache: 'no-store', redirect: 'manual' });
+        resp = await withTimeout(
+          fetch(swScriptUrl, { cache: 'no-store', redirect: 'manual' }),
+          NETWORK_WAIT_MS,
+          'sin-red',
+        );
       } catch {
         throw new Error('sin-red');
       }
@@ -289,7 +323,7 @@ async function doApply(): Promise<void> {
       }
     }
     try {
-      await reg.update();
+      await withTimeout(reg.update(), NETWORK_WAIT_MS, 'update-fallo');
     } catch {
       throw new Error('update-fallo');
     }
@@ -298,6 +332,13 @@ async function doApply(): Promise<void> {
       if (!ok && !reg.waiting) throw new Error('instalacion-no-termino');
     }
     waiting = reg.waiting;
+    // El nuevo pudo instalarse y activarse directo (sin clientes que lo
+    // retengan): activo distinto del que controla la página = hay que recargar.
+    if (!waiting && reg.active && navigator.serviceWorker.controller !== reg.active) {
+      writeApplyMark();
+      guardedReload('activo-sin-controlar');
+      return;
+    }
     if (!waiting) {
       diag('sw-apply-nada-nuevo');
       needRefresh = false;
