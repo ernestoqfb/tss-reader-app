@@ -1,5 +1,4 @@
-import { useState } from 'react';
-import { useSyncExternalStore } from 'react';
+import { useEffect, useState, useSyncExternalStore } from 'react';
 import {
   subscribeSwUpdate,
   hasUpdate,
@@ -8,7 +7,9 @@ import {
   sessionNeedsLogin,
   isApplyingUpdate,
   updateFailed,
-  reloadIsStalled,
+  reloadRequestedAtMs,
+  retryReload,
+  RELOAD_STALL_MS,
 } from '../lib/sw-update';
 import { IconClose, IconUp } from './icons';
 
@@ -25,7 +26,23 @@ import { IconClose, IconUp } from './icons';
 export function UpdateToast() {
   const show = useSyncExternalStore(subscribeSwUpdate, hasUpdate);
   const expired = useSyncExternalStore(subscribeSwUpdate, sessionNeedsLogin);
-  const [dismissed, setDismissed] = useState(false);
+  // Recarga pedida (por el toque o por workbox al tomar control el SW nuevo).
+  // El valor cambia en cada reintento y sirve de identidad del plazo.
+  const reloadAt = useSyncExternalStore(subscribeSwUpdate, reloadRequestedAtMs);
+  // Descartado = se cerró el aviso en ESTE estado de recarga: una recarga
+  // pedida después (o un reintento) lo vuelve a mostrar.
+  const [dismissedAt, setDismissedAt] = useState<number | null>(null);
+  const dismissed = dismissedAt === reloadAt;
+  // La recarga pedida en `reloadAt` no ocurrió en RELOAD_STALL_MS: se ofrece
+  // reintentar. Sin vigilante: si el timer se retrasa (página oculta), la
+  // oferta solo llega más tarde.
+  const [stalledAt, setStalledAt] = useState(0);
+  const stalled = reloadAt !== 0 && stalledAt === reloadAt;
+  useEffect(() => {
+    if (!reloadAt) return;
+    const t = window.setTimeout(() => setStalledAt(reloadAt), RELOAD_STALL_MS);
+    return () => window.clearTimeout(t);
+  }, [reloadAt]);
   const [expiredDismissed, setExpiredDismissed] = useState(false);
   // Sin service worker registrado (botón muerto, B9): falla local inmediata.
   const [noUpdater, setNoUpdater] = useState(false);
@@ -33,7 +50,6 @@ export function UpdateToast() {
   // detectada TRAS recargar (misma versión) también llega aquí.
   const busy = useSyncExternalStore(subscribeSwUpdate, isApplyingUpdate);
   const failed = useSyncExternalStore(subscribeSwUpdate, updateFailed) || noUpdater;
-  const stalled = useSyncExternalStore(subscribeSwUpdate, reloadIsStalled);
 
   // Sesión de Access expirada (detectada por el chequeo de sw.js): sin
   // re-entrar no llegan ni updates ni API. Recargar navega → Access intercepta
@@ -41,7 +57,8 @@ export function UpdateToast() {
   // prioridad si ambos aplican (aplicar el update también recarga).
   // Sesión vencida gana también sobre un aviso de versión que falló: sin
   // re-entrar a Access no hay forma de actualizar.
-  if ((!show || dismissed || failed) && expired && !expiredDismissed) {
+  const visible = (show || reloadAt !== 0) && !dismissed;
+  if ((!visible || failed) && expired && !expiredDismissed) {
     return (
       <div className="update-toast" role="status">
         <button
@@ -64,9 +81,14 @@ export function UpdateToast() {
     );
   }
 
-  if (!show || dismissed) return null;
+  if (!visible) return null;
 
   const handleApply = async () => {
+    // Recarga pedida que no terminó: este toque recarga directo.
+    if (stalled) {
+      retryReload();
+      return;
+    }
     // Sin actualizador real → botón muerto: da feedback en lugar de no hacer nada.
     if (!canApplyUpdate()) {
       setNoUpdater(true);
@@ -84,14 +106,14 @@ export function UpdateToast() {
         type="button"
         className="update-toast-action"
         onClick={handleApply}
-        disabled={busy || noUpdater}
-        aria-busy={busy}
+        disabled={!stalled && (busy || noUpdater)}
+        aria-busy={busy && !stalled}
       >
         <IconUp />{' '}
-        {busy
-          ? 'Actualizando…'
-          : stalled
-            ? 'La recarga no terminó — toca para reintentar'
+        {stalled
+          ? 'La recarga no terminó — toca para reintentar'
+          : busy
+            ? 'Actualizando…'
             : noUpdater
             ? 'No se pudo actualizar — cierra y reabre la app'
             : failed
@@ -101,7 +123,7 @@ export function UpdateToast() {
       <button
         type="button"
         className="update-toast-close"
-        onClick={() => setDismissed(true)}
+        onClick={() => setDismissedAt(reloadAt)}
         aria-label="Descartar aviso de actualización"
         title="Descartar (reaparece al reabrir la app)"
       >

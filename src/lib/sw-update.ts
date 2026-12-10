@@ -39,11 +39,10 @@ const PAGE_BUILD = `${__APP_COMMIT__}@${__APP_BUILD_ID__}`;
 const INSTALL_WAIT_MS = 30_000; // precache en 4G lento puede tardar
 const ACTIVATE_WAIT_MS = 10_000;
 const NETWORK_WAIT_MS = 10_000; // fetch de sw.js / registration.update()
-const RELOAD_STALL_MS = 15_000; // tras pedir recargar, la página sigue visible
+/** Tras pedir recargar, si la página sigue aquí pasado este tiempo la UI
+ *  ofrece reintentar (el plazo lo lleva el componente, no este módulo). */
+export const RELOAD_STALL_MS = 15_000;
 
-// Estado de la PÁGINA para decidir recargas sin adivinar:
-let unloading = false; // pagehide: la recarga ya está en curso
-let reloadStalled = false; // se pidió recargar y la página sigue viva y visible
 // Hubo controllerchange en la vida de esta página: el SW que controla ya es
 // otro y este JS es de la versión anterior → siempre hay que recargar.
 let controllerChanged = false;
@@ -96,61 +95,43 @@ function clearApplyMark(): void {
   }
 }
 
-// ÚNICA vía de recarga (la del toque y la de workbox-window vía onNeedReload):
-// sin esto, controllerchange + el 'controlling' de workbox recargaban 2-3 veces.
-// Una recarga pedida nunca se "des-pide": volver a llamar location.reload()
-// reiniciaría una navegación lenta en curso. Si a los 15 s la página sigue
-// visible y sin pagehide, la UI ofrece reintentar y ESE toque recarga directo.
-let reloading = false;
-let stallTimer = 0;
-let stallCheckWhenVisible = false;
+// ÚNICA vía de recarga automática (la del toque y la de workbox-window vía
+// onNeedReload): sin esto, controllerchange + el 'controlling' de workbox
+// recargaban 2-3 veces. Sin vigilante ni estado oculto: solo se anota CUÁNDO
+// se pidió. Si la página sigue aquí RELOAD_STALL_MS después, la UI habilita
+// un toque que recarga directo (retryReload). Una recarga pedida nunca se
+// repite sola: volver a llamar location.reload() reiniciaría una navegación
+// lenta en curso.
+let reloadRequestedAt = 0; // 0 = no se ha pedido recargar
 
-/** Revisa si la recarga pedida sigue sin ocurrir. Oculta → se revisa al volver
- *  a ser visible (no se pierde). Descargándose (pagehide) → no hay nada que hacer. */
-function checkStall(): void {
-  stallTimer = 0;
-  if (unloading) return;
-  if (document.visibilityState !== 'visible') {
-    stallCheckWhenVisible = true;
-    return;
-  }
-  diag('sw-reload-lenta');
-  reloadStalled = true;
-  applying = false;
-  notify();
+/** Marca de tiempo nueva y distinta de la anterior (la UI la usa de identidad). */
+function stampReload(): void {
+  reloadRequestedAt = Math.max(Date.now(), reloadRequestedAt + 1);
 }
 
-/** Vigilante de CADA recarga pedida (también la de reintento). */
-function armStallWatch(): void {
-  if (stallTimer) window.clearTimeout(stallTimer);
-  stallCheckWhenVisible = false;
-  stallTimer = window.setTimeout(checkStall, RELOAD_STALL_MS);
-}
-
-function guardedReload(why: string): void {
-  if (reloading) return;
-  reloading = true;
+function requestReload(why: string): void {
+  if (reloadRequestedAt) return;
+  stampReload();
+  // Marca SIEMPRE: si tras recargar la página sigue en la misma versión con
+  // un SW esperando, se detecta como falla en vez de volver a ofrecer el toque.
+  writeApplyMark();
   diag('sw-apply-reload', why);
+  notify();
   window.location.reload();
-  armStallWatch();
+}
+
+/** Toque explícito tras una recarga que no terminó: recarga directo. */
+export function retryReload(): void {
+  diag('sw-reload-reintento');
+  stampReload(); // plazo nuevo: si también se atasca, se vuelve a ofrecer
+  writeApplyMark();
+  notify();
+  window.location.reload();
 }
 
 export function initSwUpdate(): void {
   if (registered) return; // idempotente
   registered = true;
-  window.addEventListener('pagehide', () => {
-    unloading = true;
-  });
-  // Restaurada desde bfcache: la página sigue viva, el vigilante vuelve a valer.
-  window.addEventListener('pageshow', () => {
-    unloading = false;
-  });
-  document.addEventListener('visibilitychange', () => {
-    if (document.visibilityState === 'visible' && stallCheckWhenVisible) {
-      stallCheckWhenVisible = false;
-      checkStall();
-    }
-  });
   try {
     navigator.serviceWorker?.addEventListener('controllerchange', () => {
       controllerChanged = true;
@@ -178,7 +159,7 @@ export function initSwUpdate(): void {
       // workbox-window recarga solo en 'controlling' si no hay onNeedReload:
       // se canaliza a la misma recarga con guard (una sola recarga).
       onNeedReload() {
-        guardedReload('workbox-controlling');
+        requestReload('workbox-controlling');
       },
       onRegisteredSW(swUrl, registration) {
         if (!registration) return;
@@ -252,9 +233,9 @@ export function hasUpdate(): boolean {
   return needRefresh;
 }
 
-/** Hay una actualización aplicándose (el botón debe verse ocupado). */
+/** Hay una actualización aplicándose o una recarga pedida (botón ocupado). */
 export function isApplyingUpdate(): boolean {
-  return applying;
+  return applying || reloadRequestedAt > 0;
 }
 
 /** La activación falló (o falló en el intento anterior a esta recarga). */
@@ -262,9 +243,10 @@ export function updateFailed(): boolean {
   return applyFailed;
 }
 
-/** Se pidió recargar y la página sigue aquí: la UI ofrece reintentar. */
-export function reloadIsStalled(): boolean {
-  return reloadStalled;
+/** Cuándo se pidió recargar (0 = no pedida). Cambia en cada reintento: la UI
+ *  cuenta RELOAD_STALL_MS desde aquí para ofrecer reintentar. */
+export function reloadRequestedAtMs(): number {
+  return reloadRequestedAt;
 }
 
 /** La sesión de Cloudflare Access expiró (el chequeo de sw.js recibe 302 al
@@ -315,16 +297,8 @@ let inFlight: Promise<void> | null = null;
  * Toda falla rechaza la promesa para que la UI lo muestre (B9).
  */
 export function applyUpdate(): Promise<void> {
-  if (reloadStalled) {
-    // Toque explícito tras una recarga que no terminó: recargar directo.
-    diag('sw-reload-reintento');
-    reloadStalled = false;
-    applying = true;
-    notify();
-    window.location.reload();
-    armStallWatch(); // si también se atasca, se vuelve a ofrecer reintentar
-    return Promise.resolve();
-  }
+  // Recarga ya pedida: no hay nada más que activar (el reintento es retryReload).
+  if (reloadRequestedAt) return Promise.resolve();
   if (inFlight) return inFlight;
   applyFailed = false; // reintento: se limpia la falla anterior
   inFlight = doApply().catch((err) => {
@@ -358,8 +332,7 @@ async function doApply(): Promise<void> {
     // ventana lo activó) pero esta página corre con el anterior: recargar.
     const active = reg.active;
     if (controllerChanged || (active && navigator.serviceWorker.controller !== active)) {
-      writeApplyMark();
-      guardedReload('activo-sin-controlar');
+      requestReload('activo-sin-controlar');
       return;
     }
     // Nada nuevo a la vista (el SW que avisó quedó redundante): se busca de
@@ -396,8 +369,7 @@ async function doApply(): Promise<void> {
     // El nuevo pudo instalarse y activarse directo (sin clientes que lo
     // retengan): activo distinto del que controla la página = hay que recargar.
     if (!waiting && (controllerChanged || (reg.active && navigator.serviceWorker.controller !== reg.active))) {
-      writeApplyMark();
-      guardedReload('activo-sin-controlar');
+      requestReload('activo-sin-controlar');
       return;
     }
     if (!waiting) {
@@ -425,5 +397,5 @@ async function doApply(): Promise<void> {
     waiting!.postMessage({ type: 'SKIP_WAITING' });
   });
   if (!took) throw new Error('no-tomo-control');
-  guardedReload('controllerchange');
+  requestReload('controllerchange');
 }
