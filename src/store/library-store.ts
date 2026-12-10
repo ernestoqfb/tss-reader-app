@@ -99,8 +99,9 @@ interface LibraryStore {
   /** Marca que el contenido del libro ya se subió a la nube (auto-sync). No
    *  toca updatedAt para no disparar un push de progreso extra. */
   markBookPushed: (id: string) => void;
-  /** Fija posición ya reubicada + marca paragraphLayout=2 (migración de párrafos). */
-  setMigratedPosition: (id: string, chapter: number, paragraph: number, chunk: number) => void;
+  /** Marca paragraphLayout=2 y, si se da, fija la posición ya reubicada
+   *  (migración de párrafos contenedor). */
+  setMigratedPosition: (id: string, pos?: { chapter: number; paragraph: number; chunk: number }) => void;
 }
 
 /** Fusiona dos entradas del MISMO libro (misma id) sin perder campos locales
@@ -137,6 +138,9 @@ export const useLibraryStore = create<LibraryStore>()(
               totalCharacters: doc.totalCharacters,
               addedAt: syncedNow(),
               coverDataUrl: doc.coverDataUrl,
+              // Importado con el extractor actual: sus índices nacen en el
+              // espacio limpio (nunca se reubican).
+              paragraphLayout: 2,
             },
           ],
           // Reactivar un libro con id nuevo no debe chocar con una lápida vieja;
@@ -224,10 +228,17 @@ export const useLibraryStore = create<LibraryStore>()(
           tombstones: Array.from(tombById.values()),
         };
       }),
-      setMigratedPosition: (id, chapter, paragraph, chunk) => set((s) => ({
+      setMigratedPosition: (id, pos) => set((s) => ({
         books: s.books.map((b) =>
           b.id === id
-            ? { ...b, lastReadChapter: chapter, lastReadParagraph: paragraph, lastReadChunk: chunk, paragraphLayout: 2, updatedAt: syncedNow() }
+            ? {
+                ...b,
+                ...(pos
+                  ? { lastReadChapter: pos.chapter, lastReadParagraph: pos.paragraph, lastReadChunk: pos.chunk }
+                  : {}),
+                paragraphLayout: 2,
+                updatedAt: syncedNow(),
+              }
             : b,
         ),
       })),

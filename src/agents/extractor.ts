@@ -44,6 +44,9 @@ export async function extractDocument(file: File): Promise<AgentResult<Extracted
       totalCharacters,
       estimatedDurationMs: Math.round(totalCharacters / 15 * 1000), // ~15 chars/sec at 1x
       coverDataUrl,
+      // Marca el extractor ePub de bloques hoja: doc-normalize NO toca estos
+      // documentos (su texto ya no trae contenedores duplicados).
+      ...(isPdf ? {} : { extractorVersion: 2 }),
     };
 
     return { success: true, data: doc };

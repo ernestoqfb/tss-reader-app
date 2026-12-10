@@ -3,6 +3,7 @@ import { useDocument } from '../hooks/useDocument';
 import { useLibrary } from '../hooks/useLibrary';
 import { useDocumentStore } from '../store/document-store';
 import { saveDoc } from '../lib/library-docs';
+import { usePlaybackStore } from '../store/playback-store';
 import '../styles/library.css';
 
 export function ImportDropzone() {
@@ -13,6 +14,10 @@ export function ImportDropzone() {
   const handleFile = useCallback(async (file: File) => {
     const success = await loadDocument(file);
     if (success) {
+      // Libro nuevo = desde el inicio. El playback-store conserva la posición
+      // del último libro abierto; sin este seek el recién importado arrancaba
+      // en ese capítulo/párrafo y el efecto de progreso lo guardaba así.
+      usePlaybackStore.getState().seekToParagraph(0, 0);
       // The doc is now in the store — add it to library
       const doc = useDocumentStore.getState().doc;
       if (doc) {

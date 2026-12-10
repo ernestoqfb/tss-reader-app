@@ -22,6 +22,11 @@ const MAX_GAP = 2000; // chars (sin espacios) tolerados entre hijos / al final
 const MAX_MISSES = 40; // párrafos seguidos no encontrados antes de rendirse
 const SHORT_LEN = 40; // un hijo más corto que esto es ambiguo…
 const SHORT_GAP = 200; // …y solo cuenta si aparece a menos de esto del cursor
+// Dos párrafos idénticos seguidos = <div> que envolvía un solo <p> en el
+// extractor viejo. Solo si son largos: un "—¿Qué?" o un estribillo repetido
+// a propósito es corto y se respeta. (El doc limpio vive solo en memoria: el
+// guardado queda intacto, así que un falso positivo no borra texto.)
+const MIN_DUP_LEN = 40; // chars sin espacios
 
 /** Índices (en el arreglo original) de los párrafos contenedor de un capítulo. */
 export function findContainerParagraphs(paragraphs: Paragraph[]): Set<number> {
@@ -38,7 +43,9 @@ export function findContainerParagraphs(paragraphs: Paragraph[]): Set<number> {
       const t = stripped[j];
       if (!t) continue;
       if (t.length >= s.length) {
-        if (t === s && acc === 0) { covered = s.length; acc = s.length; children = 1; }
+        if (t === s && acc === 0 && s.length >= MIN_DUP_LEN) {
+          containers.add(i);
+        }
         break;
       }
       const pos = s.indexOf(t, acc);
@@ -51,7 +58,9 @@ export function findContainerParagraphs(paragraphs: Paragraph[]): Set<number> {
       acc = pos + t.length;
       children++;
     }
-    if (children > 0 && covered >= s.length * MIN_COVERAGE && s.length - acc <= MAX_GAP) {
+    // ≥ 2 hijos: un contenedor de verdad envuelve varios bloques (el de un solo
+    // bloque es el caso de duplicado exacto de arriba).
+    if (children >= 2 && covered >= s.length * MIN_COVERAGE && s.length - acc <= MAX_GAP) {
       containers.add(i);
     }
   }
@@ -80,8 +89,16 @@ function chunkTexts(text: string): string[] {
   return r.success ? r.data.chunks.map((c) => c.text) : [text];
 }
 
+/** Solo ePubs del extractor viejo pueden traer contenedores duplicados. PDFs y
+ *  ePubs del extractor actual pasan intactos (no se arriesga texto real). */
+export function needsNormalization(doc: ExtractedDoc): boolean {
+  return doc.sourceType === 'epub' && !doc.extractorVersion;
+}
+
 export function normalizeDoc(doc: ExtractedDoc): NormalizedDoc {
-  const removedByChapter = doc.chapters.map((ch) => findContainerParagraphs(ch.paragraphs));
+  const removedByChapter = needsNormalization(doc)
+    ? doc.chapters.map((ch) => findContainerParagraphs(ch.paragraphs))
+    : doc.chapters.map(() => new Set<number>());
   const changed = removedByChapter.some((r) => r.size > 0);
 
   // newIndex[c][old] = índice en el capítulo limpio del primer párrafo

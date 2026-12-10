@@ -11,6 +11,9 @@ export interface ExtractedDoc {
   /** Portada del ePub como dataURL JPEG reducido (~200px de ancho). undefined para PDF. */
   coverDataUrl?: string;
   metadata?: Record<string, string>;
+  /** Versión del extractor ePub. Ausente = extractor viejo (podía duplicar el
+   *  texto en párrafos contenedor; ver lib/doc-normalize). 2 = bloques hoja. */
+  extractorVersion?: number;
 }
 
 export interface Chapter {

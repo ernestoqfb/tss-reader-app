@@ -4,7 +4,7 @@ import { useLibraryStore } from '../store/library-store';
 import type { LibraryEntry } from '../store/library-store';
 import { useDocumentStore } from '../store/document-store';
 import { usePlaybackStore } from '../store/playback-store';
-import { loadDoc, saveDoc, deleteDoc } from '../lib/library-docs';
+import { loadDoc, deleteDoc } from '../lib/library-docs';
 import { normalizeDoc } from '../lib/doc-normalize';
 import { useAnnotationsStore } from '../store/annotations-store';
 import { SyncPanel } from './SyncPanel';
@@ -49,16 +49,28 @@ export function Library() {
         setOpenError('No se encontró el contenido guardado de este libro. Vuelve a importar el archivo.');
         return;
       }
-      // Limpia párrafos contenedor duplicados de imports viejos (ver
-      // doc-normalize) y reubica posición/anotaciones al documento limpio.
+      // Limpia EN MEMORIA los párrafos contenedor duplicados de ePubs del
+      // extractor viejo (ver doc-normalize) y reubica posición/anotaciones al
+      // documento limpio. El doc guardado (IDB y nube) NO se reescribe: así
+      // siempre está el original para reubicar índices viejos que lleguen por
+      // sync, y nada de lo que la heurística quite se pierde para siempre.
       const norm = normalizeDoc(rawDoc);
       const doc = norm.doc;
       if (norm.changed) {
-        saveDoc(id, doc).catch((err) => console.error('No se pudo guardar el libro limpio', err));
         const entry = useLibraryStore.getState().books.find((b) => b.id === id);
-        if (entry && entry.paragraphLayout !== 2 && entry.lastReadChapter != null && entry.lastReadParagraph != null) {
-          const pos = norm.remapPosition(entry.lastReadChapter, entry.lastReadParagraph, entry.lastReadChunk ?? 0);
-          useLibraryStore.getState().setMigratedPosition(id, entry.lastReadChapter, pos.paragraph, pos.chunk);
+        if (entry && entry.paragraphLayout !== 2) {
+          // Índices en el espacio viejo → reubicar UNA vez y marcar (la marca
+          // viaja en el sync junto con los índices). Sin posición: solo marcar,
+          // para que el avance que se guarde de aquí en adelante (ya en el
+          // espacio limpio) no se reubique en otro dispositivo.
+          const pos =
+            entry.lastReadChapter != null && entry.lastReadParagraph != null
+              ? {
+                  chapter: entry.lastReadChapter,
+                  ...norm.remapPosition(entry.lastReadChapter, entry.lastReadParagraph, entry.lastReadChunk ?? 0),
+                }
+              : undefined;
+          useLibraryStore.getState().setMigratedPosition(id, pos);
         }
         // Anotaciones (locales): idempotente por extracto — si el párrafo en su
         // índice del doc LIMPIO ya coincide, ya estaba reubicada.
@@ -84,6 +96,12 @@ export function Library() {
           ? Math.max(0, Math.min(book.lastReadParagraph, chapter.paragraphs.length - 1))
           : 0;
         usePlaybackStore.getState().seekToParagraph(ci, pi);
+      } else {
+        // Libro sin posición guardada (nuevo o bajado por sync sin leer): al
+        // inicio. Sin esto heredaba el capítulo/párrafo del ÚLTIMO libro
+        // abierto (el playback-store no se resetea al cerrar) y el efecto de
+        // progreso lo guardaba como su posición.
+        usePlaybackStore.getState().seekToParagraph(0, 0);
       }
     } catch (err) {
       console.error('Error al abrir el libro', err);

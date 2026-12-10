@@ -107,7 +107,13 @@ export async function extractEPub(
       const blockTexts = collectBlockTexts(body);
       let paraTexts: string[];
 
-      if (blockTexts.length > 1) {
+      // Con AL MENOS un elemento de bloque real se usan los bloques (aunque
+      // sea uno solo: un capítulo = un <p> largo no debe partirse por saltos
+      // de línea del código fuente). El respaldo por \n queda para capítulos
+      // sin ningún bloque (texto suelto en <body>, separado por saltos).
+      const hasBlocks =
+        typeof body.querySelector === 'function' && body.querySelector(BLOCK_SELECTOR) != null;
+      if (hasBlocks && blockTexts.length > 0) {
         paraTexts = blockTexts;
       } else {
         // Fallback: get all text and split by newlines
