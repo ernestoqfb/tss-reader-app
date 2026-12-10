@@ -35,8 +35,15 @@ interface ExactParse {
   leaves: Map<number, number>; // hoja → offset en el texto de ESTE
 }
 
-const isContainer = (p: ExactParse, text: string): boolean =>
-  p.kids >= 2 || text.length >= MIN_DUP_LEN;
+// FUERA de un contenedor (nivel superior): el <div> que envuelve el capítulo
+// es SIEMPRE el primer párrafo del capítulo en el extractor viejo; en otra
+// posición se exige tamaño. Así una línea de resumen/índice/estribillo que por
+// azar iguala a las siguientes ("Uno. Dos." + "Uno." + "Dos.") se respeta, y
+// las portadillas cortas ("Part 1" + "The Idea") sí se limpian.
+const MIN_TOP_LEN = 200; // chars sin espacios
+const isContainer = (p: ExactParse, text: string, firstOfChapter: boolean): boolean =>
+  (p.kids >= 2 && (firstOfChapter || text.length >= MIN_TOP_LEN)) ||
+  (p.kids === 1 && text.length >= MIN_DUP_LEN);
 
 /** ¿El párrafo m es exactamente sus siguientes párrafos concatenados? */
 function parseExact(sp: string[], m: number, depth = 0): ExactParse | null {
@@ -60,10 +67,16 @@ function parseExact(sp: string[], m: number, depth = 0): ExactParse | null {
     }
     if (at < 0) return null;
     kids++;
-    // También si es IDÉNTICO (t === s): <div><div><p> deja 3 copias seguidas y
-    // la recursión consume la cadena entera de duplicados.
+    // ¿El hijo es a su vez contenedor (también si es IDÉNTICO: <div><div><p>
+    // deja copias seguidas)? DENTRO de un contenedor se acepta de cualquier
+    // tamaño — el texto del padre ya verifica la coincidencia — salvo que el
+    // padre REPITA ese texto justo después: entonces el siguiente párrafo es
+    // una repetición genuina ("—¿Qué?" / "—¿Qué?"), no un duplicado.
     const sub = parseExact(sp, x, depth + 1);
-    if (sub && isContainer(sub, t)) {
+    let next = x + 1;
+    while (next < sp.length && !sp[next]) next++;
+    const genuineRepeat = sub != null && next < sp.length && s.startsWith(sp[next], at + t.length);
+    if (sub && !genuineRepeat) {
       inner.set(x, at);
       for (const [k, v] of sub.inner) inner.set(k, at + v);
       for (const [k, v] of sub.leaves) leaves.set(k, at + v);
@@ -84,7 +97,7 @@ export function findContainerParagraphs(paragraphs: Paragraph[]): Set<number> {
   const out = new Set<number>();
   for (let i = 0; i < sp.length; ) {
     const p = parseExact(sp, i);
-    if (p && isContainer(p, sp[i])) {
+    if (p && isContainer(p, sp[i], i === 0)) {
       out.add(i);
       for (const k of p.inner.keys()) out.add(k);
       i = p.end + 1;
@@ -162,7 +175,7 @@ export function normalizeDoc(doc: ExtractedDoc): NormalizedDoc {
     const out: Paragraph[] = [];
     for (let i = 0; i < n; ) {
       const parse = active ? parseExact(sp, i) : null;
-      if (!parse || !isContainer(parse, sp[i])) {
+      if (!parse || !isContainer(parse, sp[i], i === 0)) {
         idx[i] = out.length;
         out.push(ch.paragraphs[i]);
         i++;

@@ -218,7 +218,7 @@ export function collectBlockTexts(root: any): string[] {
     const v = t.replace(/\u2028/g, '\n').trim();
     if (v.length > 2) out.push(v);
   };
-  const push = (t: string | null | undefined, lineBreaksAreParagraphs = false) => {
+  const push = (t: string | null | undefined, lineBreaksAreParagraphs: false | 'loose' | 'pre' = false) => {
     const v = t ?? '';
     // Un bloque (o texto suelto) largo hecho de líneas con <br> — texto
     // corrido maquetado con <br>, no un verso — sería un párrafo de cientos de
@@ -226,13 +226,23 @@ export function collectBlockTexts(root: any): string[] {
     // quedan juntos con \n. Para texto SUELTO (fuera de todo bloque) y <pre>,
     // los saltos del código fuente también separan párrafos — es lo que hacía
     // el respaldo por \n del extractor viejo; en un <p> NO (caen a media oración).
-    const sep = v.includes(BR) ? /\u2028+/ : lineBreaksAreParagraphs && v.includes('\n') ? /\n+/ : null;
-    if (v.length > LONG_BLOCK && sep) {
+    let w = v;
+    if (lineBreaksAreParagraphs === 'loose' && !v.includes(BR) && v.length > LONG_BLOCK) {
+      // Texto suelto: un salto de línea es frontera de párrafo solo si hay
+      // línea en blanco o la línea anterior cierra oración. Si no, es el ancho
+      // de columna del código fuente y se une con espacio (no partir oraciones).
+      w = v
+        .split(/\n\s*\n/)
+        .map((block) => block.replace(/([.!?:;…»"”)\]])[ \t]*\n\s*/g, `$1${BR}`).replace(/\s*\n\s*/g, ' '))
+        .join(BR);
+    }
+    const sep = w.includes(BR) ? /\u2028+/ : lineBreaksAreParagraphs === 'pre' && w.includes('\n') ? /\n+/ : null;
+    if (w.length > LONG_BLOCK && sep) {
       // Líneas muy cortas ("No", "Sí", "II") se pegan a la vecina en vez de
       // perderse por el filtro de > 2 chars de pushOne.
       const merged: string[] = [];
       let carry = '';
-      for (const raw of v.split(sep)) {
+      for (const raw of w.split(sep)) {
         const line = raw.trim();
         if (!line) continue;
         if (line.replace(/\s+/g, '').length <= 2) {
@@ -246,7 +256,7 @@ export function collectBlockTexts(root: any): string[] {
       if (carry) merged.push(carry);
       for (const line of merged) pushOne(line);
     } else {
-      pushOne(v);
+      pushOne(w);
     }
   };
   const hasBlockInside = (el: any): boolean =>
@@ -266,7 +276,7 @@ export function collectBlockTexts(root: any): string[] {
   const walk = (el: any): void => {
     let run = '';
     const flush = () => {
-      push(run, true); // texto suelto: sus saltos de línea separan párrafos
+      push(run, 'loose'); // texto suelto: sus saltos de línea pueden separar párrafos
       run = '';
     };
     const children: any[] = Array.from(el?.childNodes ?? []);
@@ -292,7 +302,7 @@ export function collectBlockTexts(root: any): string[] {
         walk(node);
       } else if (BLOCK_SET.has(tag)) {
         flush();
-        push(textWithBreaks(node), tag === 'pre'); // <pre>: cada línea cuenta
+        push(textWithBreaks(node), tag === 'pre' ? 'pre' : false); // <pre>: cada línea cuenta
       } else {
         run += textWithBreaks(node); // inline (span, em, a…) dentro del texto
       }
