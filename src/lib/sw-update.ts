@@ -110,7 +110,9 @@ export function initSwUpdate(): void {
         // se borra. Si es la misma y hay SW esperando, falló (también se revisa
         // en onNeedRefresh, que puede llegar antes o después que esto).
         const mark = readApplyMark();
-        if (mark && mark.from !== PAGE_BUILD) {
+        if (mark && (mark.from !== PAGE_BUILD || !registration.waiting)) {
+          // Versión distinta, o nada esperando: no hay intento pendiente. Se
+          // borra para que un deploy posterior no se lea como falla.
           diag('sw-apply-ok', `${mark.from} → ${PAGE_BUILD}`);
           clearApplyMark();
         } else if (mark && registration.waiting && !applyFailed) {
