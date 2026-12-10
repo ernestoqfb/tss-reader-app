@@ -56,7 +56,9 @@ export function diag(tag: string, data?: unknown): void {
     if (buf.length > MAX_EVENTS) buf = buf.slice(buf.length - MAX_EVENTS);
     // Flush inmediato en eventos de transición (pueden ser lo último que corra
     // antes de un freeze de JS); throttled para el resto.
-    if (tag.startsWith('vis:') || tag.startsWith('pau') || tag.startsWith('freeze')) {
+    // Los sw-* preceden a una recarga (actualización): sin flush inmediato se
+    // perdían y el rastro del update quedaba vacío.
+    if (tag.startsWith('vis:') || tag.startsWith('pau') || tag.startsWith('freeze') || tag.startsWith('sw-')) {
       if (flushTimer) {
         clearTimeout(flushTimer);
         flushTimer = 0;

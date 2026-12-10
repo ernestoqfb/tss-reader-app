@@ -6,6 +6,7 @@
 // la UI (UpdateToast) y un toque activa el SW nuevo y recarga.
 
 import { registerSW } from 'virtual:pwa-register';
+import { diag } from './diag';
 
 type Listener = () => void;
 
@@ -24,6 +25,7 @@ export function initSwUpdate(): void {
   try {
     updateFn = registerSW({
       onNeedRefresh() {
+        diag('sw-need-refresh');
         needRefresh = true;
         listeners.forEach((l) => l());
       },
@@ -90,25 +92,69 @@ export function sessionNeedsLogin(): boolean {
   return sessionExpired;
 }
 
-/** ¿Hay un actualizador real disponible? Si es null, el botón "actualizar"
- *  sería un botón muerto (B9) y la UI debe dar feedback en su lugar. */
+/** ¿Hay un actualizador real disponible? Sin service workers el botón
+ *  "actualizar" sería un botón muerto (B9) y la UI debe dar feedback. */
 export function canApplyUpdate(): boolean {
-  return updateFn !== null;
+  return typeof navigator !== 'undefined' && 'serviceWorker' in navigator;
 }
 
+/** Red de seguridad: si el SW nuevo no toma el control en este tiempo, se
+ *  recarga igual (la recarga ya trae lo que el SW nuevo tenga activo). */
+const APPLY_RELOAD_FALLBACK_MS = 4000;
+
 /**
- * Activa el SW nuevo y recarga la página con la versión fresca. Devuelve una
- * promesa: en el camino feliz la página se recarga y la promesa no llega a
- * resolver; si NO hay actualizador o la activación falla, rechaza para que la
- * UI muestre feedback en vez de quedarse muda (B9).
+ * Activa el SW nuevo y recarga la página con la versión fresca.
+ *
+ * Bug de campo (dic-2026, Safari Mac y Android): el toque "no hacía nada". El
+ * camino anterior (updateSW de vite-plugin-pwa) solo mandaba SKIP_WAITING y
+ * dependía de que workbox-window emitiera `controlling` para recargar; si el
+ * SW nuevo ya no estaba "waiting" (se activó solo al cerrarse la app, u otra
+ * ventana lo activó) o ese evento no llegaba, no pasaba nada y tampoco había
+ * error que mostrar. Ahora se maneja directo con la API del navegador:
+ *  - hay SW esperando → SKIP_WAITING y recarga al tomar el control (o al
+ *    quedar `activated`), con recarga de respaldo a los 4 s;
+ *  - no hay SW esperando → recargar basta (el nuevo ya está activo).
  *
  * Nota de posición (B9): la recarga preserva la posición a granularidad de
- * PÁRRAFO (el store zustand la persiste), pero la posición fina intra-párrafo
- * (palabra/offset del chunk) NO se persiste y se pierde. Guardarla exigiría
- * llegar al player agent (no es one-liner), así que se acepta el trade-off:
- * reanuda al inicio del párrafo en curso.
+ * PÁRRAFO (y chunk, vía la biblioteca persistida).
  */
 export async function applyUpdate(): Promise<void> {
-  if (!updateFn) throw new Error('No hay actualizador de service worker disponible');
-  await updateFn(true);
+  if (!canApplyUpdate()) throw new Error('No hay service worker disponible');
+  const reg = await navigator.serviceWorker.getRegistration();
+  let waiting = reg?.waiting ?? null;
+  // Todavía instalándose: esperar a que quede 'installed' (≤ 4 s) antes de
+  // activarlo; recargar a medias dejaría el SW viejo y el aviso volvería.
+  if (!waiting && reg?.installing) {
+    const inst = reg.installing;
+    await new Promise<void>((resolve) => {
+      const done = () => resolve();
+      inst.addEventListener('statechange', () => {
+        if (inst.state === 'installed' || inst.state === 'activated' || inst.state === 'redundant') done();
+      });
+      window.setTimeout(done, APPLY_RELOAD_FALLBACK_MS);
+    });
+    waiting = reg.waiting ?? null;
+  }
+  diag('sw-apply', {
+    waiting: !!waiting,
+    installing: !!reg?.installing,
+    controller: !!navigator.serviceWorker.controller,
+  });
+  let reloading = false;
+  const reload = (why: string) => {
+    if (reloading) return;
+    reloading = true;
+    diag('sw-apply-reload', why);
+    window.location.reload();
+  };
+  if (!waiting) {
+    reload('sin-waiting');
+    return;
+  }
+  navigator.serviceWorker.addEventListener('controllerchange', () => reload('controllerchange'), { once: true });
+  waiting.addEventListener('statechange', () => {
+    if (waiting.state === 'activated') reload('activated');
+  });
+  waiting.postMessage({ type: 'SKIP_WAITING' });
+  window.setTimeout(() => reload('timeout'), APPLY_RELOAD_FALLBACK_MS);
 }
