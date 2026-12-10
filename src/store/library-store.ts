@@ -39,14 +39,17 @@ export interface LibraryEntry {
    *  copia con `...b`) pero al guardar progreso cambia updatedAt sin tocar este
    *  sello: el desajuste delata índices escritos en el espacio VIEJO. */
   layoutStamp?: number;
-  /** "cap:párrafo" de la última posición escrita por este código. Una PWA vieja
+  /** "cap:párrafo:chunk" de la última posición escrita por este código. Una PWA vieja
    *  que solo ABRE el libro reescribe la misma posición (y cambia updatedAt):
    *  si cap:párrafo no cambió, los índices siguen siendo los limpios. */
   layoutPos?: string;
 }
 
-const posKey = (chapter?: number, paragraph?: number): string | undefined =>
-  chapter != null && paragraph != null ? `${chapter}:${paragraph}` : undefined;
+// Incluye el CHUNK: en la versión vieja el párrafo 0 de cada capítulo es el
+// contenedor gigante, así que se puede avanzar cientos de chunks sin cambiar
+// de párrafo — solo cap:párrafo:chunk idénticos prueban que no se movió.
+const posKey = (chapter?: number, paragraph?: number, chunk?: number): string | undefined =>
+  chapter != null && paragraph != null ? `${chapter}:${paragraph}:${chunk ?? 0}` : undefined;
 
 /** ¿Los índices lastRead* de esta entrada están en el espacio LIMPIO? Solo si
  *  la marca existe y el sello coincide con el último guardado (ver layoutStamp). */
@@ -55,7 +58,7 @@ export function hasCleanLayout(b: LibraryEntry): boolean {
   if (b.layoutStamp === (b.updatedAt ?? b.addedAt)) return true;
   // Sello viejo pero misma posición que dejó este código: una PWA vieja solo
   // abrió/cerró el libro sin moverse → los índices siguen en espacio limpio.
-  const key = posKey(b.lastReadChapter, b.lastReadParagraph);
+  const key = posKey(b.lastReadChapter, b.lastReadParagraph, b.lastReadChunk);
   return key != null && b.layoutPos === key;
 }
 
@@ -208,7 +211,7 @@ export const useLibraryStore = create<LibraryStore>()(
             // los guardados siguientes sin sello y se re-reubicaban al reabrir.
             paragraphLayout: 2,
             layoutStamp: now,
-            layoutPos: posKey(chapter, paragraph),
+            layoutPos: posKey(chapter, paragraph, nextChunk),
           };
         }),
       })),
@@ -274,7 +277,9 @@ export const useLibraryStore = create<LibraryStore>()(
                 paragraphLayout: 2,
                 updatedAt: now,
                 layoutStamp: now,
-                layoutPos: pos ? posKey(pos.chapter, pos.paragraph) : posKey(b.lastReadChapter, b.lastReadParagraph),
+                layoutPos: pos
+                  ? posKey(pos.chapter, pos.paragraph, pos.chunk)
+                  : posKey(b.lastReadChapter, b.lastReadParagraph, b.lastReadChunk),
               };
         }),
       })),

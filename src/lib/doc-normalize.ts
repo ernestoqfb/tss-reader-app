@@ -177,14 +177,30 @@ export function normalizeDoc(doc: ExtractedDoc): NormalizedDoc {
       newIndex.push(idx);
       return ch;
     }
-    // Huecos a insertar ANTES de un párrafo original (o al final del último hijo).
-    const before = new Map<number, Array<{ text: string; owner: number; pos: number; len: number }>>();
-    const after = new Map<number, Array<{ text: string; owner: number; pos: number; len: number }>>();
+    // Huecos a insertar ANTES de un párrafo original (o DESPUÉS de una hoja).
+    type Gap = { text: string; owner: number; pos: number; len: number };
+    const before = new Map<number, Gap[]>();
+    const after = new Map<number, Gap[]>();
+    // Párrafos conservados que NO son hijos pero cuyo texto cae dentro de un
+    // hueco (p. ej. una frase corta tras una lista, que la detección dejó como
+    // miss): parten el hueco y se registran como tramos para la reubicación.
+    const extraKids = new Map<number, ChildSpan[]>();
+    const strippedPars = ch.paragraphs.map((p) => strip(p.text));
+    const lastLeafOf = (j: number): number => {
+      let x = j;
+      for (let guard = 0; containers.has(x) && guard < 16; guard++) {
+        const inner = containers.get(x)!;
+        x = inner[inner.length - 1].j;
+      }
+      return x;
+    };
     for (const [i, kids] of containers) {
       const text = ch.paragraphs[i].text;
-      const total = strip(text).length;
-      let cursor = 0;
-      const add = (map: typeof before, key: number, a: number, b: number) => {
+      const sI = strippedPars[i];
+      const total = sI.length;
+      const extras: ChildSpan[] = [];
+      extraKids.set(i, extras);
+      const add = (map: Map<number, Gap[]>, key: number, a: number, b: number) => {
         if (b - a < MIN_GAP_TEXT) return;
         const gapText = sliceByStripped(text, a, b);
         if (strip(gapText).length < MIN_GAP_TEXT) return;
@@ -192,19 +208,52 @@ export function normalizeDoc(doc: ExtractedDoc): NormalizedDoc {
         list.push({ text: gapText, owner: i, pos: a, len: b - a });
         map.set(key, list);
       };
+      // Hueco [a, b) que precede al índice `keyEnd`; los párrafos sueltos entre
+      // jFrom y keyEnd con texto DENTRO del hueco lo parten (sin duplicarlos).
+      const addSplit = (keyEnd: number, a: number, b: number, jFrom: number) => {
+        let cur = a;
+        for (let m = jFrom; m < keyEnd; m++) {
+          if (containers.has(m)) continue;
+          const t = strippedPars[m];
+          if (!t) continue;
+          const at = sI.indexOf(t, cur);
+          if (at < 0 || at + t.length > b) continue;
+          add(before, m, cur, at);
+          extras.push({ j: m, pos: at, len: t.length });
+          cur = at + t.length;
+        }
+        add(before, keyEnd, cur, b);
+      };
+      let cursor = 0;
+      let prevLeaf = i;
       for (const k of kids) {
-        add(before, k.j, cursor, k.pos);
+        addSplit(k.j, cursor, k.pos, prevLeaf + 1);
         cursor = Math.max(cursor, k.pos + k.len);
+        prevLeaf = lastLeafOf(k.j);
       }
-      // El hueco final va tras la ÚLTIMA HOJA del contenedor: si el último hijo
-      // es a su vez contenedor (anidado), sus hojas vienen después de él.
-      let lastJ = kids[kids.length - 1].j;
-      for (let guard = 0; containers.has(lastJ) && guard < 16; guard++) {
-        const inner = containers.get(lastJ)!;
-        lastJ = inner[inner.length - 1].j;
+      // Hueco final: tras la ÚLTIMA HOJA (en anidados, la del hijo interior),
+      // partido también por párrafos sueltos que le sigan y caigan dentro.
+      let anchor = prevLeaf;
+      let cur = cursor;
+      for (let m = prevLeaf + 1; m < ch.paragraphs.length && m <= prevLeaf + 50; m++) {
+        if (containers.has(m)) break;
+        const t = strippedPars[m];
+        if (!t) continue;
+        const at = sI.indexOf(t, cur);
+        if (at < 0 || at + t.length > total) break;
+        add(before, m, cur, at);
+        extras.push({ j: m, pos: at, len: t.length });
+        cur = at + t.length;
+        anchor = m;
       }
-      add(after, lastJ, cursor, total);
+      add(after, anchor, cur, total);
     }
+    // Orden de documento cuando varios contenedores dejan hueco en el MISMO
+    // punto: antes de un párrafo, primero el del exterior (índice menor); tras
+    // una hoja, primero el del interior (su texto termina antes que el del
+    // exterior que lo envuelve).
+    for (const list of before.values()) list.sort((x, y) => x.owner - y.owner);
+    for (const list of after.values()) list.sort((x, y) => y.owner - x.owner);
     const gapIndex = new Map<string, number>(); // `${owner}:${pos}` → índice nuevo
     const emitGaps = (list?: Array<{ text: string; owner: number; pos: number; len: number }>) => {
       for (const g of list ?? []) {
@@ -220,7 +269,7 @@ export function normalizeDoc(doc: ExtractedDoc): NormalizedDoc {
     }
     // Tramos ordenados de cada contenedor (hijos + huecos rescatados).
     for (const [i, kids] of containers) {
-      const list: Segment[] = kids.map((k) => ({ kind: 'child' as const, ...k }));
+      const list: Segment[] = [...kids, ...(extraKids.get(i) ?? [])].map((k) => ({ kind: 'child' as const, ...k }));
       for (const m of [before, after]) {
         for (const gs of m.values()) {
           for (const g of gs) {
