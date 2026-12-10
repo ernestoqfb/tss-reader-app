@@ -51,7 +51,15 @@ export function findContainerParagraphs(paragraphs: Paragraph[]): Set<number> {
       const pos = s.indexOf(t, acc);
       // Un texto corto ("Notas", "• Leer.") puede aparecer por casualidad MÁS
       // ADELANTE: solo cuenta si está pegado a donde vamos; si no, es un miss.
-      if (pos < 0 || (t.length < SHORT_LEN && pos - acc > SHORT_GAP)) { misses++; continue; }
+      if (pos < 0 || (t.length < SHORT_LEN && pos - acc > SHORT_GAP)) {
+        // Ya cubierto: hoja de un contenedor INTERIOR que ya se contó (o su
+        // duplicado). No es un miss — sin esto, un contenedor exterior que
+        // envuelve otros contenedores se rendía tras MAX_MISSES hojas.
+        const earlier = s.indexOf(t);
+        if (earlier >= 0 && earlier < acc) continue;
+        misses++;
+        continue;
+      }
       if (pos - acc > MAX_GAP) break;
       misses = 0;
       covered += t.length;

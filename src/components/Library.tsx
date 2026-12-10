@@ -2,6 +2,7 @@ import { useState, useCallback, useMemo } from 'react';
 import { useLibrary } from '../hooks/useLibrary';
 import { useLibraryStore } from '../store/library-store';
 import type { LibraryEntry } from '../store/library-store';
+import { hasCleanLayout } from '../store/library-store';
 import { useDocumentStore } from '../store/document-store';
 import { usePlaybackStore } from '../store/playback-store';
 import { loadDoc, deleteDoc } from '../lib/library-docs';
@@ -58,7 +59,7 @@ export function Library() {
       const doc = norm.doc;
       if (norm.changed) {
         const entry = useLibraryStore.getState().books.find((b) => b.id === id);
-        if (entry && entry.paragraphLayout !== 2) {
+        if (entry && !hasCleanLayout(entry)) {
           // Índices en el espacio viejo → reubicar UNA vez y marcar (la marca
           // viaja en el sync junto con los índices). Sin posición: solo marcar,
           // para que el avance que se guarde de aquí en adelante (ya en el

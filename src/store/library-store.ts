@@ -34,6 +34,17 @@ export interface LibraryEntry {
    *  con los índices, así que la reubicación se hace UNA sola vez aunque el libro
    *  se abra en varios dispositivos. */
   paragraphLayout?: number;
+  /** Copia de updatedAt (o addedAt) escrita por el MISMO código que conoce
+   *  paragraphLayout. Una versión vieja de la app conserva paragraphLayout (lo
+   *  copia con `...b`) pero al guardar progreso cambia updatedAt sin tocar este
+   *  sello: el desajuste delata índices escritos en el espacio VIEJO. */
+  layoutStamp?: number;
+}
+
+/** ¿Los índices lastRead* de esta entrada están en el espacio LIMPIO? Solo si
+ *  la marca existe y el sello coincide con el último guardado (ver layoutStamp). */
+export function hasCleanLayout(b: LibraryEntry): boolean {
+  return b.paragraphLayout === 2 && b.layoutStamp === (b.updatedAt ?? b.addedAt);
 }
 
 /** Lápida de un libro borrado (M9). Viaja en el snapshot para que el borrado se
@@ -126,6 +137,7 @@ export const useLibraryStore = create<LibraryStore>()(
       tombstones: [],
       addBook: (doc: ExtractedDoc) => {
         const id = `${doc.sourceType}-${doc.title}-${Date.now()}`;
+        const addedAt = syncedNow();
         set((s) => ({
           books: [
             ...s.books,
@@ -136,11 +148,12 @@ export const useLibraryStore = create<LibraryStore>()(
               sourceType: doc.sourceType,
               totalPages: doc.totalPages,
               totalCharacters: doc.totalCharacters,
-              addedAt: syncedNow(),
+              addedAt,
               coverDataUrl: doc.coverDataUrl,
               // Importado con el extractor actual: sus índices nacen en el
               // espacio limpio (nunca se reubican).
               paragraphLayout: 2,
+              layoutStamp: addedAt,
             },
           ],
           // Reactivar un libro con id nuevo no debe chocar con una lápida vieja;
@@ -168,13 +181,16 @@ export const useLibraryStore = create<LibraryStore>()(
           // OTRO párrafo: arrastrarlo hacía que ▶ arrancara a media frase.
           const samePos = b.lastReadChapter === chapter && b.lastReadParagraph === paragraph;
           const nextChunk = chunk != null ? chunk : samePos ? b.lastReadChunk : 0;
+          const now = syncedNow();
           return {
             ...b,
             lastReadChapter: chapter,
             lastReadParagraph: paragraph,
             ...(percent != null ? { lastReadPercent: percent } : {}),
             ...(nextChunk != null ? { lastReadChunk: nextChunk } : {}),
-            updatedAt: syncedNow(),
+            updatedAt: now,
+            // Si ya estaba en espacio limpio, sigue estándolo: renueva el sello.
+            ...(hasCleanLayout(b) ? { layoutStamp: now } : {}),
           };
         }),
       })),
@@ -229,18 +245,19 @@ export const useLibraryStore = create<LibraryStore>()(
         };
       }),
       setMigratedPosition: (id, pos) => set((s) => ({
-        books: s.books.map((b) =>
-          b.id === id
-            ? {
+        books: s.books.map((b) => {
+          if (b.id !== id) return b;
+          const now = syncedNow();
+          return {
                 ...b,
                 ...(pos
                   ? { lastReadChapter: pos.chapter, lastReadParagraph: pos.paragraph, lastReadChunk: pos.chunk }
                   : {}),
                 paragraphLayout: 2,
-                updatedAt: syncedNow(),
-              }
-            : b,
-        ),
+                updatedAt: now,
+                layoutStamp: now,
+              };
+        }),
       })),
       markBookPushed: (id) => set((s) => ({
         books: s.books.map((b) => (b.id === id ? { ...b, bookPushed: true } : b)),

@@ -216,6 +216,17 @@ export function collectBlockTexts(root: any): string[] {
   };
   const hasBlockInside = (el: any): boolean =>
     typeof el?.querySelector === 'function' && el.querySelector(BLOCK_SELECTOR) != null;
+  // Texto de un nodo con <br> como salto de línea (textContent los pierde y
+  // pega "línea1línea2": una sola "palabra" para TTS y karaoke).
+  const textWithBreaks = (node: any): string => {
+    if (node.nodeType === 3) return node.textContent ?? '';
+    if (node.nodeType !== 1) return '';
+    const tag = String(node.localName || node.nodeName || '').toLowerCase();
+    if (tag === 'br') return '\n';
+    let out = '';
+    for (const child of Array.from<any>(node.childNodes ?? [])) out += textWithBreaks(child);
+    return out;
+  };
 
   const walk = (el: any): void => {
     let run = '';
@@ -231,15 +242,22 @@ export function collectBlockTexts(root: any): string[] {
       }
       if (node.nodeType !== 1) continue;
       const tag = String(node.localName || node.nodeName || '').toLowerCase();
+      if (tag === 'br') {
+        // Texto suelto partido con <br> (capítulos sin <p>): cada línea es un
+        // párrafo, como hacía el respaldo por saltos — si no, todo el capítulo
+        // quedaba en UN párrafo gigante junto a su único encabezado.
+        flush();
+        continue;
+      }
       if (hasBlockInside(node)) {
         // Contenedor (de bloque o inline que envuelve bloques): descender.
         flush();
         walk(node);
       } else if (BLOCK_SET.has(tag)) {
         flush();
-        push(node.textContent);
+        push(textWithBreaks(node));
       } else {
-        run += node.textContent ?? ''; // inline (span, em, a…) dentro del texto
+        run += textWithBreaks(node); // inline (span, em, a…) dentro del texto
       }
     }
     flush();
